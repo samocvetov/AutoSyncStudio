@@ -59,7 +59,7 @@ func main() {
 		BackgroundColour: &options.RGBA{R: 9, G: 17, B: 29, A: 255},
 		Windows: &windows.Options{
 			DisableWindowIcon: false,
-			WindowClassName:   "AutoSyncStudioDesktop",
+			WindowClassName:   "AutoSyncStudioMulticamDesktop",
 		},
 	})
 	if err != nil {

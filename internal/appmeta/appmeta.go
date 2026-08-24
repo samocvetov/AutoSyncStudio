@@ -1,9 +1,9 @@
 package appmeta
 
 const (
-	Name        = "AutoSync Studio"
-	Version     = "1.0.86"
+	Name        = "AutoSync Studio Multicam"
+	Version     = "2.0.27"
 	DisplayName = Name + " " + Version
-	DesktopExe  = "AutoSyncStudioDesktop-" + Version + ".exe"
-	ServerExe   = "AutoSyncRenderServerDesktop-" + Version + ".exe"
+	DesktopExe  = "AutoSyncStudioMulticamDesktop-" + Version + ".exe"
+	ServerExe   = "AutoSyncStudioMulticamRenderServerDesktop-" + Version + ".exe"
 )

@@ -2,6 +2,192 @@
 
 All notable changes to this project are recorded in this file.
 
+## [2.0.27] - 2026-08-24
+
+### Added
+- Added Mic Mix master preparation for multicam projects without external master audio: multiple microphone files are aligned, processed, mixed into `audio_mix/mic_master.wav`, and saved with `mic_mix_plan.json` diagnostics.
+- Added a Multicam UI mode for External master vs Mic Mix, including multi-file microphone selection and automatic reuse of the generated mic master in the existing Analyze/Render flow.
+
+### Fixed
+- Kept the stable 2.0.26 multicam renderer unchanged while allowing new mic-only recordings to feed it through a generated master audio file.
+
+## [2.0.26] - 2026-05-25
+
+### Fixed
+- Restored scalable full-interview multicam rendering by using each camera part and master audio as single FFmpeg inputs with a filter script, avoiding the Windows command-line limit on Smart AI cuts.
+- Switched Smart AI camera assignment to stable aggregate speaker-to-track mapping and stopped treating multiple parts of two cameras as extra cameras for cutaways.
+- Made multicam output atomic and preserved detailed FFmpeg diagnostics and plan status when a render fails.
+
+## [2.0.25] - 2026-05-25
+
+### Fixed
+- Kept the dominant AssemblyAI speaker on the primary camera instead of allowing camera audio activity to swap that speaker to camera 2.
+- Mapped the other speaker to the other covered base camera in two-camera Smart AI renders, while preserving availability fallback for uncovered ranges.
+
+## [2.0.24] - 2026-05-25
+
+### Fixed
+- Changed unstable multicam sync handling so an unsupported first offset is replaced by the strongest validated candidate instead of being kept as a fallback.
+- Fixed the Cam 1 failure mode where Analyze warned about stronger candidates around the real camera start but render still used the old `194.080s` delay.
+
+## [2.0.23] - 2026-05-25
+
+### Fixed
+- Added multi-window sync validation for multicam Analyze so a single false audio-correlation peak no longer receives high confidence when later source windows disagree.
+- Added sync warnings to Analyze/render diagnostics when a camera file has unstable offset candidates, making bad Cam 1 matches visible in the plan instead of silently reporting `0.92` confidence.
+
+## [2.0.22] - 2026-05-25
+
+### Fixed
+- Removed the unsafe backward camera-part offset correction that rewrote earlier parts from later part timings, preserving each part's measured sync offset as the source of truth.
+- Added warning-only diagnostics for large gaps or overlaps between consecutive camera parts without mutating measured offsets.
+
+## [2.0.21] - 2026-05-22
+
+### Fixed
+- Restored the normal Smart AI multicam preview/render behavior by removing the temporary forced camera-rotation verification plan.
+- Restored normal 2.x preview windows to start at the first available camera coverage while keeping large-offset sync search, part-chain offset correction, and segment-input-seek rendering.
+
+## [2.0.20] - 2026-05-22
+
+### Fixed
+- Added camera-part chain normalization so a false early match on part 1 can be corrected from the following part's measured offset and the previous part duration.
+- Fixed the reported Cam 1 case where `A_0642` measured at `194.080s` is normalized to the continuous-part expectation from `A_0643`, preventing Cam 1 from being cut hundreds of seconds out of sync while Cam 2 is correct.
+
+## [2.0.19] - 2026-05-22
+
+### Fixed
+- Changed multicam preview/final render start selection to begin at the first common base-camera coverage window when multiple base cameras exist, so 5-minute checks no longer render mostly single-camera material before the second camera starts.
+- Added common-coverage diagnostics to render responses and plan JSON, including start/end, policy, and the constraining camera slot.
+
+## [2.0.18] - 2026-05-22
+
+### Fixed
+- Expanded first-part multicam offset analysis to search the master audio up to the configured max offset window instead of only the first analysis window, preventing false early matches when cameras really start several minutes into the master recording.
+- Raised the hidden multicam max offset window to 900 seconds so large camera starts, including around the 8-minute mark, are measured during Analyze and invalidate older 12-second Analyze reuse.
+
+## [2.0.17] - 2026-05-22
+
+### Fixed
+- Restored segment input seeking for final multicam renders so camera parts are cut with `-ss/-to -i` inputs instead of filter-level `trim/atrim`, avoiding edit-list timing drift that could make video appear to start around 8 minutes late.
+- Added focused multicam timing tests for delayed first parts, stitched camera parts, cut-boundary previews, and segment-input-seek command shape.
+
+## [2.0.16] - 2026-05-22
+
+### Fixed
+- Reverted the incorrect `2.0.15` `segment-input-seek` multicam timing experiment and restored the working `2.x` filter-trim render model.
+- Added the actual ffmpeg command to multicam plan JSON and extra timing warnings for source/master duration mismatch and master timeline discontinuities.
+
+## [2.0.15] - 2026-05-21
+
+### Fixed
+- Restored the Russian UI strings as valid UTF-8 after the frontend source was saved with a bad encoding conversion.
+- Switched the final multicam render compiler back to segment input seeking (`-ss/-to -i` per video/audio segment) to avoid Sony/XAVC edit-list timing drift from filter-level `trim`/`atrim`.
+- Added `renderTimingMode: "segment-input-seek"` to multicam render diagnostics and plan JSON.
+
+## [2.0.14] - 2026-05-21
+
+### Fixed
+- Changed Smart AI shot selection so AssemblyAI speaker labels define utterance boundaries, while the visible camera is selected from camera-audio activity per utterance instead of a global dominant-speaker heuristic.
+- Made measured-offset reuse strict: cached metrics must match the exact file path, logical camera slot, and part index.
+
+## [2.0.13] - 2026-05-21
+
+### Fixed
+- Tightened measured-offset reuse so cached multicam analysis is reused only when file path, logical camera slot, and part index all match, preventing stale Analyze data from being applied to the wrong camera after folder/order fixes.
+
+## [2.0.12] - 2026-05-21
+
+### Changed
+- Removed the browser confirmation dialog before preview multicam renders; the Render button now starts immediately.
+
+## [2.0.11] - 2026-05-21
+
+### Fixed
+- Changed camera-folder part ordering to natural filename order first, so files like `B_0089.MP4`, `B_0090.MP4` are loaded in numeric sequence even when filesystem modified times are reversed.
+
+## [2.0.10] - 2026-05-21
+
+### Fixed
+- Fixed normal 2/5 minute multicam previews to start at the first available camera coverage instead of absolute master time 0, preventing shortened preview renders when cameras start later than master audio.
+- Added retry classification for AssemblyAI upload connections forcibly closed by the remote host.
+
+## [2.0.9] - 2026-04-29
+
+### Added
+- Added a local PyAnnote test panel for `pyannote/speaker-diarization-community-1` with 2-minute, 5-minute, and part-cut +/-4-minute test windows.
+- Added `/api/test-pyannote`, a bundled Python runner, and `*_pyannote_test_*.json` cache files next to the master audio.
+
+## [2.0.8] - 2026-04-28
+
+### Changed
+- Changed default multicam output names to `multicam_MM_DD.mp4` with automatic numbered collision avoidance.
+- Cleaned up the Render Backend panel layout and fixed the AssemblyAI field label.
+
+## [2.0.7] - 2026-04-28
+
+### Added
+- Added an AssemblyAI transcript cache next to the selected master audio. Smart AI multicam renders now reuse a valid `*_assemblyai.json` transcript instead of uploading the same audio again.
+- Added AssemblyAI cache diagnostics to the runtime output and multicam plan JSON.
+
+## [2.0.6] - 2026-04-28
+
+### Fixed
+- Restored the multicam `Склейка частей ±2 мин` preview semantics: `previewMode=cuts` now renders a 4-minute master-timeline window around the first real camera-part boundary instead of the first 240 seconds.
+- Fixed high-level shot summaries and analyze export labels to report logical camera/part numbers instead of flattened input indexes.
+
+## [2.0.5] - 2026-04-28
+
+### Fixed
+- Fixed part-aware multicam sync analysis for camera folders with multiple files: later parts are now matched near the previous part's expected master timeline position instead of being correlated only against the start of the master audio.
+- Made render/export reuse safer by recalculating stale or impossible reused offsets when a later part appears before the previous part on the same camera track.
+
+## [2.0.4] - 2026-04-28
+
+### Fixed
+- Restored the stable multicam lipsync timing contract: every rendered video segment is now paired with the exact matching master-audio trim before concat, preventing drift when parts, gaps, or preview windows compress the output timeline.
+- Moved render diagnostics to the actual render timing data instead of stale request-side measured offsets, and write a sidecar `*_plan.json` with master/source/output timings and timing warnings.
+
+## [2.0.3] - 2026-04-28
+
+### Added
+- Added project auto-fill for the multicam screen: selecting a master audio file now detects nearby `Cam_1`, `Cam_2`, `Cam_3`, and `Out` folders, loads camera parts, and suggests the final render path automatically.
+
+### Fixed
+- Fixed project auto-fill folder detection by making the shared path-exists API report existing folders as valid paths too.
+
+## [2.0.2] - 2026-04-28
+
+### Changed
+- Removed the remaining legacy Shorts/Reels, Full Captions, Single-Cam, Classic, Gemini, and OpenAI UI strings/helpers from the active `2.x` multicam frontend.
+- Removed the unused Shorts/Reels, Full Captions, and LLM backend planner/render code from the `2.x` studio app.
+- Kept the working multicam flow unchanged: folder-based camera parts, manual part ordering, Smart AI, Cam 3 close-up roles, plan diagnostics, and local/remote render backend remain active.
+
+## [2.0.1] - 2026-04-28
+
+### Changed
+- Split the `2.x` desktop runtime into a cleaner multicam shell: static asset serving, tool/status handlers, and settings persistence are now separated out of the main studio app file.
+- Simplified persisted `2.x` app settings down to the active multicam requirement: only the `AssemblyAI` key is stored by the live UI path.
+- Moved backend/runtime JavaScript into dedicated `main.backend.js` and `main.boot.js` files so multicam UI logic is no longer mixed with startup and remote-tools behavior.
+- Reframed the old “update ffmpeg” behavior as automatic `ffmpeg-over-ip` tools management with a lightweight retry action instead of a primary manual update flow.
+- Removed legacy root UI/code duplicates and temporary `internal/studioapp/app.go.*` backup files from the `2.x` working line.
+
+## [2.0.0] - 2026-04-27
+
+### Added
+- Started a separate `2.0.x` product line as `AutoSync Studio Multicam`, with dedicated desktop and render-server executable names.
+
+### Changed
+- Simplified the desktop surface to a multicam-first edition with only `Multicam` and `Render Backend` visible in the main UI.
+- Fixed the multicam UI contract to `primaryCamera = 1` and `Smart AI` as the only active editing mode in the new product line.
+- Reduced backend AI settings in the visible UI to the multicam-required `AssemblyAI` key.
+- Stopped exposing legacy single-cam, shorts, and full-captions HTTP routes from the new multicam app surface.
+
+## [1.0.101] - 2026-04-27
+
+### Stable
+- Locked `1.0.101` as the current stable desktop build after successful use on multiple real projects.
+
 ## [1.0.86] - 2026-04-02
 
 ### Changed

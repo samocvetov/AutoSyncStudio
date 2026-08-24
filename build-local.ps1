@@ -8,10 +8,10 @@ if (-not $version) {
   throw "VERSION file is empty"
 }
 
-$studioCliExe = "autosync-studio-$version.exe"
-$renderCliExe = "autosync-render-server-$version.exe"
-$studioDesktopExe = "AutoSyncStudioDesktop-$version.exe"
-$renderDesktopExe = "AutoSyncRenderServerDesktop-$version.exe"
+$studioCliExe = "autosync-studio-multicam-$version.exe"
+$renderCliExe = "autosync-multicam-render-server-$version.exe"
+$studioDesktopExe = "AutoSyncStudioMulticamDesktop-$version.exe"
+$renderDesktopExe = "AutoSyncStudioMulticamRenderServerDesktop-$version.exe"
 
 $dirs = @(
   $cacheRoot,
@@ -41,6 +41,14 @@ $env:GOPROXY = "off"
 
 & (Join-Path $root "build-winres.ps1")
 
+function Assert-GoBuildSucceeded {
+  param([string]$ArtifactName)
+
+  if ($LASTEXITCODE -ne 0) {
+    throw "go build failed for $ArtifactName (exit code $LASTEXITCODE)"
+  }
+}
+
 function Build-WailsDesktop {
   param(
     [string]$ProjectDir,
@@ -49,13 +57,16 @@ function Build-WailsDesktop {
 
   Write-Host "Building $ExpectedExeName as Windows GUI app from $ProjectDir..."
   go build -work -buildvcs=false -tags production -ldflags "-H windowsgui -w -s" -o $ExpectedExeName $ProjectDir
+  Assert-GoBuildSucceeded -ArtifactName $ExpectedExeName
 }
 
 Write-Host "Building $studioCliExe from root package..."
 go build -work -buildvcs=false -o $studioCliExe .
+Assert-GoBuildSucceeded -ArtifactName $studioCliExe
 
 Write-Host "Building $renderCliExe from render-server package..."
 go build -work -buildvcs=false -o $renderCliExe ./cmd/render-server
+Assert-GoBuildSucceeded -ArtifactName $renderCliExe
 
 Build-WailsDesktop -ProjectDir "./cmd/studio-desktop" -ExpectedExeName $studioDesktopExe
 Build-WailsDesktop -ProjectDir "./cmd/render-server-desktop" -ExpectedExeName $renderDesktopExe
