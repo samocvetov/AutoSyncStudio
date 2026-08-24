@@ -76,7 +76,7 @@ function Write-WinResources {
           "0409": {
             "FileDescription": "$Description",
             "OriginalFilename": "$OriginalFilename",
-            "ProductName": "AutoSync Studio",
+            "ProductName": "AutoSync Studio Multicam",
             "FileVersion": "$version",
             "ProductVersion": "$version"
           }
@@ -99,8 +99,8 @@ function Write-WinResources {
 
 Push-Location $root
 try {
-  Write-WinResources -TargetDir (Join-Path $root "cmd\studio-desktop") -Description "AutoSync Studio Desktop" -OriginalFilename "AutoSyncStudioDesktop.exe"
-  Write-WinResources -TargetDir (Join-Path $root "cmd\render-server-desktop") -Description "AutoSync Studio Render Server" -OriginalFilename "AutoSyncRenderServerDesktop.exe"
+  Write-WinResources -TargetDir (Join-Path $root "cmd\studio-desktop") -Description "AutoSync Studio Multicam Desktop" -OriginalFilename "AutoSyncStudioMulticamDesktop.exe"
+  Write-WinResources -TargetDir (Join-Path $root "cmd\render-server-desktop") -Description "AutoSync Studio Multicam Render Server" -OriginalFilename "AutoSyncStudioMulticamRenderServerDesktop.exe"
 } finally {
   Pop-Location
 }

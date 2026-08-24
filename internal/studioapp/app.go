@@ -11,8 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -25,15 +23,10 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
-	"autosyncstudio/internal/appmeta"
 	"autosyncstudio/internal/bundles"
 	windowsbundle "autosyncstudio/third_party/windows"
 )
-
-//go:embed index.html main.js
-var staticFiles embed.FS
 
 //go:embed fonts/*
 var embeddedFontFiles embed.FS
@@ -43,8 +36,10 @@ const (
 	defaultSampleRate     = 16000
 	defaultAnalyzeSeconds = 180.0
 	defaultMaxLagSeconds  = 12.0
+	defaultMulticamMaxLag = 900.0
 	coarseWindowSamples   = 320
 	fineWindowSamples     = 80
+	syncConsensusMinScore = 0.18
 )
 
 type App struct {
@@ -57,24 +52,34 @@ type App struct {
 }
 
 type progressEvent struct {
-	Percent          float64               `json:"percent,omitempty"`
-	Message          string                `json:"message,omitempty"`
-	Done             bool                  `json:"done,omitempty"`
-	Error            string                `json:"error,omitempty"`
-	OutputPath       string                `json:"outputPath,omitempty"`
-	Duration         string                `json:"duration,omitempty"`
-	TranscriptSource string                `json:"transcriptSource,omitempty"`
-	SRTPath          string                `json:"srtPath,omitempty"`
-	TextPath         string                `json:"textPath,omitempty"`
-	ASSPath          string                `json:"assPath,omitempty"`
-	Command          string                `json:"command,omitempty"`
-	Shots            []multicamShotSummary `json:"shots,omitempty"`
-	TotalTime        float64               `json:"totalTime,omitempty"`
-	PlanPath         string                `json:"planPath,omitempty"`
-	Files            []shortsRenderedFile  `json:"files,omitempty"`
-	Failed           []string              `json:"failed,omitempty"`
-	Rendered         int                   `json:"rendered,omitempty"`
-	ShortsPlan       *shortsPlanResponse   `json:"shortsPlan,omitempty"`
+	Percent             float64                        `json:"percent,omitempty"`
+	Message             string                         `json:"message,omitempty"`
+	Done                bool                           `json:"done,omitempty"`
+	Error               string                         `json:"error,omitempty"`
+	OutputPath          string                         `json:"outputPath,omitempty"`
+	Duration            string                         `json:"duration,omitempty"`
+	TranscriptSource    string                         `json:"transcriptSource,omitempty"`
+	SRTPath             string                         `json:"srtPath,omitempty"`
+	TextPath            string                         `json:"textPath,omitempty"`
+	ASSPath             string                         `json:"assPath,omitempty"`
+	Command             string                         `json:"command,omitempty"`
+	Shots               []multicamShotSummary          `json:"shots,omitempty"`
+	RenderSegments      []multicamRenderSegmentSummary `json:"renderSegments,omitempty"`
+	TotalTime           float64                        `json:"totalTime,omitempty"`
+	PlanPath            string                         `json:"planPath,omitempty"`
+	AudioTrimStart      float64                        `json:"audioTrimStart,omitempty"`
+	AudioTrimEnd        float64                        `json:"audioTrimEnd,omitempty"`
+	PreviewMode         string                         `json:"previewMode,omitempty"`
+	PreviewWindowStart  float64                        `json:"previewWindowStart,omitempty"`
+	PreviewWindowEnd    float64                        `json:"previewWindowEnd,omitempty"`
+	PreviewBoundary     float64                        `json:"previewBoundary,omitempty"`
+	TimingWarnings      []string                       `json:"timingWarnings,omitempty"`
+	AssemblyAICachePath string                         `json:"assemblyAiCachePath,omitempty"`
+	AssemblyAICacheUsed bool                           `json:"assemblyAiCacheUsed,omitempty"`
+	RenderTimingMode    string                         `json:"renderTimingMode,omitempty"`
+	RenderAssemblyMode  string                         `json:"renderAssemblyMode,omitempty"`
+	UniqueVideoInputs   int                            `json:"uniqueVideoInputs,omitempty"`
+	RenderSegmentCount  int                            `json:"renderSegmentCount,omitempty"`
 }
 
 type apiError struct {
@@ -99,10 +104,10 @@ type pathExistsResponse struct {
 }
 
 type appSettings struct {
-	AssemblyAIKey string `json:"assemblyAiKey,omitempty"`
-	GeminiAIKey   string `json:"geminiAiKey,omitempty"`
-	OpenAIKey     string `json:"openAiKey,omitempty"`
-	AIKey         string `json:"aiKey,omitempty"`
+	AssemblyAIKey      string `json:"assemblyAiKey,omitempty"`
+	PyannotePythonPath string `json:"pyannotePythonPath,omitempty"`
+	PyannoteHFToken    string `json:"pyannoteHfToken,omitempty"`
+	PyannoteDevice     string `json:"pyannoteDevice,omitempty"`
 }
 
 type systemInfoResponse struct {
@@ -175,19 +180,41 @@ type syncRenderResponse struct {
 }
 
 type multicamAnalyzeRequest struct {
-	MasterAudioPath string   `json:"masterAudioPath"`
-	CameraPaths     []string `json:"cameraPaths"`
-	AnalyzeSeconds  float64  `json:"analyzeSeconds"`
-	MaxLagSeconds   float64  `json:"maxLagSeconds"`
+	MasterAudioPath string                       `json:"masterAudioPath"`
+	CameraPaths     []string                     `json:"cameraPaths"`
+	CameraTracks    []multicamCameraTrackRequest `json:"cameraTracks,omitempty"`
+	AnalyzeSeconds  float64                      `json:"analyzeSeconds"`
+	MaxLagSeconds   float64                      `json:"maxLagSeconds"`
+}
+
+type multicamCameraTrackRequest struct {
+	Slot                 int      `json:"slot"`
+	FolderPath           string   `json:"folderPath,omitempty"`
+	Paths                []string `json:"paths"`
+	SourceType           string   `json:"sourceType,omitempty"`
+	LeftSpeaker          string   `json:"leftSpeaker,omitempty"`
+	RightSpeaker         string   `json:"rightSpeaker,omitempty"`
+	ManualSpeakerMapping bool     `json:"manualSpeakerMapping,omitempty"`
 }
 
 type multicamCameraResult struct {
-	Path           string  `json:"path"`
-	DelaySeconds   float64 `json:"delaySeconds"`
-	DelayMs        int     `json:"delayMs"`
-	Confidence     float64 `json:"confidence"`
-	Duration       float64 `json:"duration"`
-	Recommendation string  `json:"recommendation"`
+	TrackIndex           int     `json:"trackIndex,omitempty"`
+	TrackSlot            int     `json:"trackSlot,omitempty"`
+	PartIndex            int     `json:"partIndex,omitempty"`
+	FolderPath           string  `json:"folderPath,omitempty"`
+	SourceType           string  `json:"sourceType,omitempty"`
+	Path                 string  `json:"path"`
+	DelaySeconds         float64 `json:"delaySeconds"`
+	DelayMs              int     `json:"delayMs"`
+	Confidence           float64 `json:"confidence"`
+	Duration             float64 `json:"duration"`
+	CoverageStart        float64 `json:"coverageStart,omitempty"`
+	CoverageEnd          float64 `json:"coverageEnd,omitempty"`
+	Recommendation       string  `json:"recommendation"`
+	SyncWarning          string  `json:"syncWarning,omitempty"`
+	DetectedLeftSpeaker  string  `json:"detectedLeftSpeaker,omitempty"`
+	DetectedRightSpeaker string  `json:"detectedRightSpeaker,omitempty"`
+	MappingConfidence    float64 `json:"mappingConfidence,omitempty"`
 }
 
 type multicamAnalyzeResponse struct {
@@ -196,21 +223,26 @@ type multicamAnalyzeResponse struct {
 }
 
 type multicamExportRequest struct {
-	MasterAudioPath  string                 `json:"masterAudioPath"`
-	CameraPaths      []string               `json:"cameraPaths"`
-	AnalyzeSeconds   float64                `json:"analyzeSeconds"`
-	MaxLagSeconds    float64                `json:"maxLagSeconds"`
-	MeasuredCameras  []multicamCameraResult `json:"measuredCameras,omitempty"`
-	OutputDir        string                 `json:"outputDir"`
-	CRF              int                    `json:"crf"`
-	Preset           string                 `json:"preset"`
-	ExecutionMode    string                 `json:"executionMode"`
-	RemoteAddress    string                 `json:"remoteAddress"`
-	RemoteSecret     string                 `json:"remoteSecret"`
-	RemoteClientPath string                 `json:"remoteClientPath"`
+	MasterAudioPath  string                       `json:"masterAudioPath"`
+	CameraPaths      []string                     `json:"cameraPaths"`
+	CameraTracks     []multicamCameraTrackRequest `json:"cameraTracks,omitempty"`
+	AnalyzeSeconds   float64                      `json:"analyzeSeconds"`
+	MaxLagSeconds    float64                      `json:"maxLagSeconds"`
+	MeasuredCameras  []multicamCameraResult       `json:"measuredCameras,omitempty"`
+	OutputDir        string                       `json:"outputDir"`
+	CRF              int                          `json:"crf"`
+	Preset           string                       `json:"preset"`
+	ExecutionMode    string                       `json:"executionMode"`
+	RemoteAddress    string                       `json:"remoteAddress"`
+	RemoteSecret     string                       `json:"remoteSecret"`
+	RemoteClientPath string                       `json:"remoteClientPath"`
 }
 
 type multicamExportPlan struct {
+	TrackIndex   int     `json:"trackIndex,omitempty"`
+	TrackSlot    int     `json:"trackSlot,omitempty"`
+	PartIndex    int     `json:"partIndex,omitempty"`
+	SourceType   string  `json:"sourceType,omitempty"`
 	Path         string  `json:"path"`
 	DelaySeconds float64 `json:"delaySeconds"`
 	DelayMs      int     `json:"delayMs"`
@@ -228,144 +260,49 @@ type multicamExportResponse struct {
 }
 
 type multicamRenderRequest struct {
-	MasterAudioPath   string                 `json:"masterAudioPath"`
-	CameraPaths       []string               `json:"cameraPaths"`
-	AnalyzeSeconds    float64                `json:"analyzeSeconds"`
-	MaxLagSeconds     float64                `json:"maxLagSeconds"`
-	MeasuredCameras   []multicamCameraResult `json:"measuredCameras,omitempty"`
-	OutputPath        string                 `json:"outputPath"`
-	PreviewSeconds    float64                `json:"previewSeconds"`
-	CRF               int                    `json:"crf"`
-	Preset            string                 `json:"preset"`
-	ExecutionMode     string                 `json:"executionMode"`
-	RemoteAddress     string                 `json:"remoteAddress"`
-	RemoteSecret      string                 `json:"remoteSecret"`
-	RemoteClientPath  string                 `json:"remoteClientPath"`
-	ShotWindowSeconds float64                `json:"shotWindowSeconds"`
-	MinShotSeconds    float64                `json:"minShotSeconds"`
-	PrimaryCamera     int                    `json:"primaryCamera"`
-	EditMode          string                 `json:"editMode"`
-	AssemblyAIKey     string                 `json:"assemblyAiKey"`
-	AIProvider        string                 `json:"aiProvider"`
-	AIKey             string                 `json:"aiKey"`
-	AIPrompt          string                 `json:"aiPrompt"`
+	MasterAudioPath   string                       `json:"masterAudioPath"`
+	CameraPaths       []string                     `json:"cameraPaths"`
+	CameraTracks      []multicamCameraTrackRequest `json:"cameraTracks,omitempty"`
+	AnalyzeSeconds    float64                      `json:"analyzeSeconds"`
+	MaxLagSeconds     float64                      `json:"maxLagSeconds"`
+	MeasuredCameras   []multicamCameraResult       `json:"measuredCameras,omitempty"`
+	OutputPath        string                       `json:"outputPath"`
+	PreviewSeconds    float64                      `json:"previewSeconds"`
+	PreviewMode       string                       `json:"previewMode,omitempty"`
+	CRF               int                          `json:"crf"`
+	Preset            string                       `json:"preset"`
+	ExecutionMode     string                       `json:"executionMode"`
+	RemoteAddress     string                       `json:"remoteAddress"`
+	RemoteSecret      string                       `json:"remoteSecret"`
+	RemoteClientPath  string                       `json:"remoteClientPath"`
+	ShotWindowSeconds float64                      `json:"shotWindowSeconds"`
+	MinShotSeconds    float64                      `json:"minShotSeconds"`
+	PrimaryCamera     int                          `json:"primaryCamera"`
+	EditMode          string                       `json:"editMode"`
+	AssemblyAIKey     string                       `json:"assemblyAiKey"`
 }
 
 type multicamRenderResponse struct {
-	OutputPath   string                `json:"outputPath"`
-	Duration     string                `json:"duration"`
-	Command      string                `json:"command"`
-	Shots        []multicamShotSummary `json:"shots"`
-	TotalSeconds float64               `json:"totalSeconds"`
-}
-
-type shortsPlanRequest struct {
-	VideoPath       string   `json:"videoPath"`
-	AudioPath       string   `json:"audioPath,omitempty"`
-	AnalyzeSeconds  float64  `json:"analyzeSeconds,omitempty"`
-	MaxLagSeconds   float64  `json:"maxLagSeconds,omitempty"`
-	AssemblyAIKey   string   `json:"assemblyAiKey"`
-	AIProvider      string   `json:"aiProvider"`
-	AIKey           string   `json:"aiKey"`
-	AIPrompt        string   `json:"aiPrompt"`
-	ShortsCount     int      `json:"shortsCount"`
-	MasterAudioPath string   `json:"masterAudioPath,omitempty"`
-	CameraPaths     []string `json:"cameraPaths,omitempty"`
-	PrimaryCamera   int      `json:"primaryCamera,omitempty"`
-}
-
-type shortSegment struct {
-	ID             string  `json:"id"`
-	Title          string  `json:"title"`
-	Start          float64 `json:"start"`
-	End            float64 `json:"end"`
-	Duration       float64 `json:"duration"`
-	Reason         string  `json:"reason"`
-	CameraHint     int     `json:"cameraHint,omitempty"`
-	Enabled        bool    `json:"enabled"`
-	PreviewCommand string  `json:"previewCommand"`
-	Command        string  `json:"command,omitempty"`
-}
-
-type shortsPlanResponse struct {
-	Provider         string              `json:"provider"`
-	Segments         []shortSegment      `json:"segments"`
-	Utterances       []AssemblyUtterance `json:"utterances,omitempty"`
-	Note             string              `json:"note"`
-	TimelineSource   string              `json:"timelineSource,omitempty"`
-	SyncDelaySeconds float64             `json:"syncDelaySeconds,omitempty"`
-	TimelineDuration float64             `json:"timelineDuration,omitempty"`
-}
-
-type shortsRenderRequest struct {
-	VideoPath         string              `json:"videoPath"`
-	AudioPath         string              `json:"audioPath,omitempty"`
-	OutputDir         string              `json:"outputDir"`
-	Segments          []shortSegment      `json:"segments"`
-	Utterances        []AssemblyUtterance `json:"utterances,omitempty"`
-	Formats           []string            `json:"formats"`
-	CaptionsMode      string              `json:"captionsMode"`
-	SubtitleFont      string              `json:"subtitleFont,omitempty"`
-	SubtitleBgColor   string              `json:"subtitleBgColor,omitempty"`
-	SubtitleBgOpacity int                 `json:"subtitleBgOpacity,omitempty"`
-	SyncDelaySeconds  float64             `json:"syncDelaySeconds,omitempty"`
-	CRF               int                 `json:"crf"`
-	Preset            string              `json:"preset"`
-	ExecutionMode     string              `json:"executionMode"`
-	RemoteAddress     string              `json:"remoteAddress"`
-	RemoteSecret      string              `json:"remoteSecret"`
-	RemoteClientPath  string              `json:"remoteClientPath"`
-}
-
-type fullCaptionsRenderRequest struct {
-	VideoPath         string `json:"videoPath"`
-	AudioPath         string `json:"audioPath,omitempty"`
-	OutputDir         string `json:"outputDir"`
-	CaptionsMode      string `json:"captionsMode"`
-	AssemblyAIKey     string `json:"assemblyAiKey"`
-	SubtitleFont      string `json:"subtitleFont,omitempty"`
-	SubtitleBgColor   string `json:"subtitleBgColor,omitempty"`
-	SubtitleBgOpacity int    `json:"subtitleBgOpacity,omitempty"`
-	CRF               int    `json:"crf"`
-	Preset            string `json:"preset"`
-	ExecutionMode     string `json:"executionMode"`
-	RemoteAddress     string `json:"remoteAddress"`
-	RemoteSecret      string `json:"remoteSecret"`
-	RemoteClientPath  string `json:"remoteClientPath"`
-}
-
-type fullCaptionsRenderResponse struct {
-	OutputPath       string `json:"outputPath"`
-	Duration         string `json:"duration"`
-	TranscriptSource string `json:"transcriptSource"`
-	SRTPath          string `json:"srtPath,omitempty"`
-	TextPath         string `json:"textPath,omitempty"`
-	ASSPath          string `json:"assPath,omitempty"`
-}
-
-type shortsRenderedFile struct {
-	SegmentID string  `json:"segmentId"`
-	Title     string  `json:"title"`
-	Format    string  `json:"format"`
-	Output    string  `json:"output"`
-	Start     float64 `json:"start"`
-	End       float64 `json:"end"`
-}
-
-type shortsRenderResponse struct {
-	OutputDir     string               `json:"outputDir"`
-	PlanPath      string               `json:"planPath"`
-	Files         []shortsRenderedFile `json:"files"`
-	Duration      string               `json:"duration"`
-	RenderedCount int                  `json:"renderedCount"`
-	Failed        []string             `json:"failed,omitempty"`
-}
-
-type shortRenderPreset struct {
-	ID         string
-	FileSuffix string
-	Width      int
-	Height     int
+	OutputPath          string                         `json:"outputPath"`
+	Duration            string                         `json:"duration"`
+	Command             string                         `json:"command"`
+	Shots               []multicamShotSummary          `json:"shots"`
+	RenderSegments      []multicamRenderSegmentSummary `json:"renderSegments,omitempty"`
+	TotalSeconds        float64                        `json:"totalSeconds"`
+	PlanPath            string                         `json:"planPath,omitempty"`
+	AudioTrimStart      float64                        `json:"audioTrimStart,omitempty"`
+	AudioTrimEnd        float64                        `json:"audioTrimEnd,omitempty"`
+	PreviewMode         string                         `json:"previewMode,omitempty"`
+	PreviewWindowStart  float64                        `json:"previewWindowStart,omitempty"`
+	PreviewWindowEnd    float64                        `json:"previewWindowEnd,omitempty"`
+	PreviewBoundary     float64                        `json:"previewBoundary,omitempty"`
+	TimingWarnings      []string                       `json:"timingWarnings,omitempty"`
+	AssemblyAICachePath string                         `json:"assemblyAiCachePath,omitempty"`
+	AssemblyAICacheUsed bool                           `json:"assemblyAiCacheUsed,omitempty"`
+	RenderTimingMode    string                         `json:"renderTimingMode,omitempty"`
+	RenderAssemblyMode  string                         `json:"renderAssemblyMode,omitempty"`
+	UniqueVideoInputs   int                            `json:"uniqueVideoInputs,omitempty"`
+	RenderSegmentCount  int                            `json:"renderSegmentCount,omitempty"`
 }
 
 type multicamShotSummary struct {
@@ -374,11 +311,68 @@ type multicamShotSummary struct {
 	End         float64 `json:"end"`
 }
 
+type multicamRenderSegmentSummary struct {
+	TrackIndex      int     `json:"trackIndex,omitempty"`
+	TrackSlot       int     `json:"trackSlot,omitempty"`
+	PartIndex       int     `json:"partIndex,omitempty"`
+	SourceType      string  `json:"sourceType,omitempty"`
+	Role            string  `json:"role,omitempty"`
+	Path            string  `json:"path"`
+	TimelineStart   float64 `json:"timelineStart"`
+	TimelineEnd     float64 `json:"timelineEnd"`
+	MasterStart     float64 `json:"masterStart,omitempty"`
+	MasterEnd       float64 `json:"masterEnd,omitempty"`
+	SourceStart     float64 `json:"sourceStart"`
+	SourceEnd       float64 `json:"sourceEnd"`
+	BaseTrackSlot   int     `json:"baseTrackSlot,omitempty"`
+	SelectionReason string  `json:"selectionReason,omitempty"`
+	DelaySeconds    float64 `json:"delaySeconds,omitempty"`
+}
+
+type multicamRenderResult struct {
+	OutputPath          string
+	Command             string
+	Elapsed             time.Duration
+	Shots               []shotSegment
+	RenderSegments      []multicamRenderSegmentSummary
+	TotalSeconds        float64
+	PlanPath            string
+	AudioTrimStart      float64
+	AudioTrimEnd        float64
+	PreviewMode         string
+	PreviewWindowStart  float64
+	PreviewWindowEnd    float64
+	PreviewBoundary     float64
+	TimingWarnings      []string
+	AssemblyAICachePath string
+	AssemblyAICacheUsed bool
+	RenderTimingMode    string
+	RenderAssemblyMode  string
+	UniqueVideoInputs   int
+	RenderSegmentCount  int
+	FilterGraph         string
+	RenderStatus        string
+	RenderError         string
+}
+
+type compiledMulticamSegment struct {
+	CameraIndex int
+	Summary     multicamRenderSegmentSummary
+}
+
+type multicamFFmpegAssembly struct {
+	Args              []string
+	FilterGraph       string
+	UsedSegments      []compiledMulticamSegment
+	UniqueVideoInputs int
+}
+
 type syncMetrics struct {
-	DelaySeconds  float64
-	Confidence    float64
-	VideoDuration float64
-	AudioDuration float64
+	DelaySeconds      float64
+	Confidence        float64
+	VideoDuration     float64
+	AudioDuration     float64
+	ValidationWarning string
 }
 
 type executionPlan struct {
@@ -397,16 +391,23 @@ type videoStreamMeta struct {
 }
 
 type multicamAnalysis struct {
-	Path     string
-	Metrics  syncMetrics
-	Envelope []float64
-	Meta     videoStreamMeta
+	Path       string
+	Source     string
+	TrackSlot  int
+	PartIndex  int
+	SourceType string
+	Role       string
+	Metrics    syncMetrics
+	Envelope   []float64
+	Meta       videoStreamMeta
 }
 
 type shotSegment struct {
 	CameraIndex int
 	Start       float64
 	End         float64
+	MasterStart float64
+	MasterEnd   float64
 }
 
 type AssemblyUploadRes struct {
@@ -441,6 +442,31 @@ type AssemblyPollRes struct {
 	Error         string              `json:"error"`
 	Utterances    []AssemblyUtterance `json:"utterances"`
 	AudioDuration float64             `json:"audio_duration"`
+}
+
+type assemblyTranscriptCacheConfig struct {
+	SpeakerLabels     bool     `json:"speakerLabels"`
+	SpeechModels      []string `json:"speechModels"`
+	LanguageDetection bool     `json:"languageDetection"`
+}
+
+type assemblyTranscriptCache struct {
+	Version          int                           `json:"version"`
+	CreatedAt        string                        `json:"createdAt"`
+	SourceAudioPath  string                        `json:"sourceAudioPath"`
+	SourceSize       int64                         `json:"sourceSize"`
+	SourceModifiedAt string                        `json:"sourceModifiedAt"`
+	AssemblyConfig   assemblyTranscriptCacheConfig `json:"assemblyConfig"`
+	AudioDuration    float64                       `json:"audioDuration,omitempty"`
+	Utterances       []AssemblyUtterance           `json:"utterances"`
+}
+
+type assemblyTranscriptResult struct {
+	Utterances    []AssemblyUtterance
+	AudioDuration float64
+	CachePath     string
+	CacheUsed     bool
+	CacheWarnings []string
 }
 
 func NewApp() *App {
@@ -489,360 +515,6 @@ func newCommand(name string, args ...string) *exec.Cmd {
 	cmd := exec.Command(name, args...)
 	applyWindowsCommandAttrs(cmd)
 	return cmd
-}
-
-func (a *App) Run() error {
-	ln, err := net.Listen("tcp", a.addr)
-	if err != nil {
-		return err
-	}
-	a.addr = ln.Addr().String()
-	return a.RunListener(ln)
-}
-
-func (a *App) RunListener(ln net.Listener) error {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", a.handleIndex)
-	mux.HandleFunc("/main.js", a.handleMainJS)
-	mux.HandleFunc("/api/system", a.handleSystem)
-	mux.HandleFunc("/api/ffmpeg-over-ip-tools", a.handleFFmpegOverIPTools)
-	mux.HandleFunc("/api/update-ffmpeg-over-ip-tools", a.handleUpdateFFmpegOverIPTools)
-	mux.HandleFunc("/api/backend-status", a.handleBackendStatus)
-	mux.HandleFunc("/api/pick-file", a.handlePickFile)
-	mux.HandleFunc("/api/pick-directory", a.handlePickDirectory)
-	mux.HandleFunc("/api/pick-save", a.handlePickSave)
-	mux.HandleFunc("/api/path-exists", a.handlePathExists)
-	mux.HandleFunc("/api/settings", a.handleSettings)
-	mux.HandleFunc("/api/analyze-sync", a.handleAnalyzeSync)
-	mux.HandleFunc("/api/render-sync", a.handleRenderSync)
-	mux.HandleFunc("/api/render-sync-stream", a.handleRenderSyncStream)
-	mux.HandleFunc("/api/cancel", a.handleCancel)
-	mux.HandleFunc("/api/analyze-multicam", a.handleAnalyzeMulticam)
-	mux.HandleFunc("/api/export-multicam-plan", a.handleExportMulticamPlan)
-	mux.HandleFunc("/api/render-multicam", a.handleRenderMulticam)
-	mux.HandleFunc("/api/render-multicam-stream", a.handleRenderMulticamStream)
-	mux.HandleFunc("/api/plan-shorts", a.handlePlanShorts)
-	mux.HandleFunc("/api/plan-shorts-stream", a.handlePlanShortsStream)
-	mux.HandleFunc("/api/render-shorts", a.handleRenderShorts)
-	mux.HandleFunc("/api/render-shorts-stream", a.handleRenderShortsStream)
-	mux.HandleFunc("/api/render-full-captions", a.handleRenderFullCaptions)
-	mux.HandleFunc("/api/render-full-captions-stream", a.handleRenderFullCaptionsStream)
-
-	log.Printf("AutoSync Studio is ready at http://%s\n", a.addr)
-	return http.Serve(ln, mux)
-}
-
-func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
-	a.serveEmbeddedFile(w, "index.html", "text/html; charset=utf-8")
-}
-
-func (a *App) handleMainJS(w http.ResponseWriter, r *http.Request) {
-	a.serveEmbeddedFile(w, "main.js", "application/javascript; charset=utf-8")
-}
-
-func (a *App) serveEmbeddedFile(w http.ResponseWriter, name, contentType string) {
-	data, err := fs.ReadFile(staticFiles, name)
-	if err != nil {
-		http.Error(w, "embedded asset missing", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Write(data)
-}
-
-func (a *App) handleSystem(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	a.writeJSON(w, http.StatusOK, systemInfoResponse{
-		Name:              appmeta.Name,
-		Version:           appmeta.Version,
-		Address:           a.addr,
-		FFmpegPath:        a.ffmpegPath,
-		FFprobePath:       a.ffprobePath,
-		BundledPlatform:   "windows-amd64",
-		BundledComponents: bundles.ComponentsForPlatform("windows-amd64"),
-		RemoteTools:       windowsbundle.GetFFmpegOverIPStatus(r.Context(), false),
-	})
-}
-
-func (a *App) handleFFmpegOverIPTools(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	a.writeJSON(w, http.StatusOK, windowsbundle.GetFFmpegOverIPStatus(r.Context(), true))
-}
-
-func (a *App) handleUpdateFFmpegOverIPTools(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	status, err := windowsbundle.UpdateFFmpegOverIP(r.Context())
-	if err != nil {
-		a.writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	a.writeJSON(w, http.StatusOK, status)
-}
-
-func (a *App) handleBackendStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
-	var req backendStatusRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-
-	status := a.inspectBackendStatus(req)
-	a.writeJSON(w, http.StatusOK, status)
-}
-
-func (a *App) handlePickFile(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if runtime.GOOS != "windows" {
-		a.writeError(w, http.StatusNotImplemented, "native picker is only implemented for Windows builds")
-		return
-	}
-
-	var req pickerRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-
-	path, err := windowsPickFile(req.Kind)
-	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	a.writeJSON(w, http.StatusOK, pickerResponse{Path: path})
-}
-
-func (a *App) handlePickDirectory(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if runtime.GOOS != "windows" {
-		a.writeError(w, http.StatusNotImplemented, "native picker is only implemented for Windows builds")
-		return
-	}
-
-	path, err := windowsPickDirectory()
-	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	a.writeJSON(w, http.StatusOK, pickerResponse{Path: path})
-}
-
-func (a *App) handlePickSave(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if runtime.GOOS != "windows" {
-		a.writeError(w, http.StatusNotImplemented, "native picker is only implemented for Windows builds")
-		return
-	}
-
-	var req pickerRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-
-	path, err := windowsPickSave(req.Kind, req.Path)
-	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	a.writeJSON(w, http.StatusOK, pickerResponse{Path: path})
-}
-
-func (a *App) handlePathExists(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	var req pathExistsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	path := strings.TrimSpace(req.Path)
-	if path == "" {
-		a.writeJSON(w, http.StatusOK, pathExistsResponse{Exists: false})
-		return
-	}
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		a.writeJSON(w, http.StatusOK, pathExistsResponse{Exists: false})
-		return
-	}
-	a.writeJSON(w, http.StatusOK, pathExistsResponse{Exists: true})
-}
-
-func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		settings, err := loadAppSettings()
-		if err != nil {
-			a.writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		a.writeJSON(w, http.StatusOK, settings)
-	case http.MethodPost:
-		var req appSettings
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-			return
-		}
-		req.AssemblyAIKey = strings.TrimSpace(req.AssemblyAIKey)
-		req.GeminiAIKey = strings.TrimSpace(req.GeminiAIKey)
-		req.OpenAIKey = strings.TrimSpace(req.OpenAIKey)
-		req.AIKey = ""
-		if err := saveAppSettings(req); err != nil {
-			a.writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		a.writeJSON(w, http.StatusOK, req)
-	default:
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
-func (a *App) handleAnalyzeSync(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
-
-	var req syncAnalyzeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	metrics, err := a.analyzeSync(req.VideoPath, req.AudioPath, req.AnalyzeSeconds, req.MaxLagSeconds)
-	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	response := syncAnalyzeResponse{
-		DelaySeconds:   round(metrics.DelaySeconds, 3),
-		DelayMs:        int(math.Round(metrics.DelaySeconds * 1000)),
-		Confidence:     round(metrics.Confidence, 3),
-		VideoDuration:  round(metrics.VideoDuration, 2),
-		AudioDuration:  round(metrics.AudioDuration, 2),
-		Recommendation: describeDelay(metrics.DelaySeconds),
-		RenderSummary:  buildRenderSummary(metrics.DelaySeconds),
-	}
-	a.writeJSON(w, http.StatusOK, response)
-}
-
-func (a *App) handleRenderSync(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
-
-	var req syncRenderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	outPath, cmdString, elapsed, err := a.renderSyncedFile(req, nil)
-	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	a.writeJSON(w, http.StatusOK, syncRenderResponse{
-		OutputPath: outPath,
-		Duration:   elapsed.String(),
-		Command:    cmdString,
-	})
-}
-
-func (a *App) handleRenderSyncStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
-
-	var req syncRenderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	streamJSON(w, func(send func(progressEvent)) {
-		outPath, cmdString, elapsed, err := a.renderSyncedFile(req, send)
-		if err != nil {
-			send(progressEvent{Error: err.Error()})
-			return
-		}
-		send(progressEvent{
-			Done:       true,
-			OutputPath: outPath,
-			Duration:   elapsed.String(),
-			Command:    cmdString,
-			Message:    "render complete",
-		})
-	})
 }
 
 func (a *App) handleCancel(w http.ResponseWriter, r *http.Request) {
@@ -922,13 +594,16 @@ func (a *App) handleAnalyzeMulticam(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	cameraPaths, parts := applyFlattenedMulticamParts(req.CameraPaths, req.CameraTracks)
+	req.CameraPaths = cameraPaths
 	if len(req.CameraPaths) == 0 {
 		a.writeError(w, http.StatusBadRequest, "cameraPaths must contain at least one path")
 		return
 	}
 
 	results := make([]multicamCameraResult, 0, len(req.CameraPaths))
-	for _, path := range req.CameraPaths {
+	expectedStartByTrack := map[int]float64{}
+	for index, path := range req.CameraPaths {
 		path = strings.TrimSpace(path)
 		if path == "" {
 			continue
@@ -938,20 +613,55 @@ func (a *App) handleAnalyzeMulticam(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		metrics, err := a.analyzeSync(path, req.MasterAudioPath, req.AnalyzeSeconds, req.MaxLagSeconds)
+		part := partInfoForPath(path, parts, index)
+		metrics, _, err := a.analyzeMulticamPartMetrics(path, req.MasterAudioPath, part, nil, expectedStartByTrack, req.AnalyzeSeconds, req.MaxLagSeconds)
 		if err != nil {
 			a.writeError(w, http.StatusBadRequest, fmt.Sprintf("%s: %v", path, err))
 			return
 		}
-		results = append(results, multicamCameraResult{
+		result := multicamCameraResult{
+			TrackIndex:     part.TrackIndex,
+			TrackSlot:      part.TrackSlot,
+			PartIndex:      part.PartIndex,
+			FolderPath:     part.FolderPath,
+			SourceType:     part.SourceType,
 			Path:           path,
 			DelaySeconds:   round(metrics.DelaySeconds, 3),
 			DelayMs:        int(math.Round(metrics.DelaySeconds * 1000)),
 			Confidence:     round(metrics.Confidence, 3),
 			Duration:       round(metrics.VideoDuration, 2),
+			CoverageStart:  round(metrics.DelaySeconds, 3),
+			CoverageEnd:    round(metrics.DelaySeconds+metrics.VideoDuration, 3),
 			Recommendation: describeDelay(metrics.DelaySeconds),
+			SyncWarning:    metrics.ValidationWarning,
+		}
+		if part.SourceType == "horizontal-dual" {
+			result.DetectedLeftSpeaker = defaultSpeakerSide(part.LeftSpeaker, "1")
+			result.DetectedRightSpeaker = defaultSpeakerSide(part.RightSpeaker, "2")
+			result.MappingConfidence = 1
+		}
+		results = append(results, multicamCameraResult{
+			TrackIndex:           result.TrackIndex,
+			TrackSlot:            result.TrackSlot,
+			PartIndex:            result.PartIndex,
+			FolderPath:           result.FolderPath,
+			SourceType:           result.SourceType,
+			Path:                 result.Path,
+			DelaySeconds:         result.DelaySeconds,
+			DelayMs:              result.DelayMs,
+			Confidence:           result.Confidence,
+			Duration:             result.Duration,
+			CoverageStart:        result.CoverageStart,
+			CoverageEnd:          result.CoverageEnd,
+			Recommendation:       result.Recommendation,
+			SyncWarning:          result.SyncWarning,
+			DetectedLeftSpeaker:  result.DetectedLeftSpeaker,
+			DetectedRightSpeaker: result.DetectedRightSpeaker,
+			MappingConfidence:    result.MappingConfidence,
 		})
 	}
+
+	results = normalizeMulticamPartChainResults(results)
 
 	a.writeJSON(w, http.StatusOK, multicamAnalyzeResponse{
 		MasterAudioPath: req.MasterAudioPath,
@@ -978,6 +688,9 @@ func (a *App) handleExportMulticamPlan(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	cameraPaths, parts := applyFlattenedMulticamParts(req.CameraPaths, req.CameraTracks)
+	req.CameraPaths = cameraPaths
+	req.MeasuredCameras = normalizeMulticamPartChainResults(req.MeasuredCameras)
 	if len(req.CameraPaths) == 0 {
 		a.writeError(w, http.StatusBadRequest, "cameraPaths must contain at least one path")
 		return
@@ -1000,7 +713,8 @@ func (a *App) handleExportMulticamPlan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	plans := make([]multicamExportPlan, 0, len(req.CameraPaths))
-	for _, path := range req.CameraPaths {
+	expectedStartByTrack := map[int]float64{}
+	for index, path := range req.CameraPaths {
 		path = strings.TrimSpace(path)
 		if path == "" {
 			continue
@@ -1010,17 +724,18 @@ func (a *App) handleExportMulticamPlan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		metrics, ok := measuredMetricsForPath(path, req.MeasuredCameras)
-		if !ok {
-			var err error
-			metrics, err = a.analyzeSync(path, req.MasterAudioPath, req.AnalyzeSeconds, req.MaxLagSeconds)
-			if err != nil {
-				a.writeError(w, http.StatusBadRequest, fmt.Sprintf("%s: %v", path, err))
-				return
-			}
+		part := partInfoForPath(path, parts, index)
+		metrics, _, err := a.analyzeMulticamPartMetrics(path, req.MasterAudioPath, part, req.MeasuredCameras, expectedStartByTrack, req.AnalyzeSeconds, req.MaxLagSeconds)
+		if err != nil {
+			a.writeError(w, http.StatusBadRequest, fmt.Sprintf("%s: %v", path, err))
+			return
 		}
 
 		plan := buildCameraAlignPlan(path, metrics.DelaySeconds, outputDir, preset, crf, metrics.Confidence, planBackend)
+		plan.TrackIndex = part.TrackIndex
+		plan.TrackSlot = part.TrackSlot
+		plan.PartIndex = part.PartIndex
+		plan.SourceType = part.SourceType
 		plans = append(plans, plan)
 	}
 
@@ -1051,32 +766,42 @@ func (a *App) handleRenderMulticam(w http.ResponseWriter, r *http.Request) {
 		a.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	cameraPaths, _ := applyFlattenedMulticamParts(req.CameraPaths, req.CameraTracks)
+	req.CameraPaths = cameraPaths
 	if len(req.CameraPaths) == 0 {
 		a.writeError(w, http.StatusBadRequest, "cameraPaths must contain at least one path")
 		return
 	}
 
-	outputPath, cmdString, elapsed, shots, totalSeconds, err := a.renderMulticam(req, nil)
+	result, err := a.renderMulticam(req, nil)
 	if err != nil {
 		a.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	summaries := make([]multicamShotSummary, 0, len(shots))
-	for _, shot := range shots {
-		summaries = append(summaries, multicamShotSummary{
-			CameraIndex: shot.CameraIndex + 1,
-			Start:       round(shot.Start, 3),
-			End:         round(shot.End, 3),
-		})
-	}
+	summaries := buildMulticamShotSummariesFromSegments(result.Shots, result.RenderSegments)
 
 	a.writeJSON(w, http.StatusOK, multicamRenderResponse{
-		OutputPath:   outputPath,
-		Duration:     elapsed.String(),
-		Command:      cmdString,
-		Shots:        summaries,
-		TotalSeconds: round(totalSeconds, 3),
+		OutputPath:          result.OutputPath,
+		Duration:            result.Elapsed.String(),
+		Command:             result.Command,
+		Shots:               summaries,
+		RenderSegments:      result.RenderSegments,
+		TotalSeconds:        round(result.TotalSeconds, 3),
+		PlanPath:            result.PlanPath,
+		AudioTrimStart:      round(result.AudioTrimStart, 3),
+		AudioTrimEnd:        round(result.AudioTrimEnd, 3),
+		PreviewMode:         result.PreviewMode,
+		PreviewWindowStart:  round(result.PreviewWindowStart, 3),
+		PreviewWindowEnd:    round(result.PreviewWindowEnd, 3),
+		PreviewBoundary:     round(result.PreviewBoundary, 3),
+		TimingWarnings:      result.TimingWarnings,
+		AssemblyAICachePath: result.AssemblyAICachePath,
+		AssemblyAICacheUsed: result.AssemblyAICacheUsed,
+		RenderTimingMode:    result.RenderTimingMode,
+		RenderAssemblyMode:  result.RenderAssemblyMode,
+		UniqueVideoInputs:   result.UniqueVideoInputs,
+		RenderSegmentCount:  result.RenderSegmentCount,
 	})
 }
 
@@ -1099,273 +824,515 @@ func (a *App) handleRenderMulticamStream(w http.ResponseWriter, r *http.Request)
 		a.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	cameraPaths, _ := applyFlattenedMulticamParts(req.CameraPaths, req.CameraTracks)
+	req.CameraPaths = cameraPaths
 	if len(req.CameraPaths) == 0 {
 		a.writeError(w, http.StatusBadRequest, "cameraPaths must contain at least one path")
 		return
 	}
 
 	streamJSON(w, func(send func(progressEvent)) {
-		outputPath, cmdString, elapsed, shots, totalSeconds, err := a.renderMulticam(req, send)
+		result, err := a.renderMulticam(req, send)
 		if err != nil {
-			send(progressEvent{Error: err.Error()})
-			return
-		}
-		summaries := make([]multicamShotSummary, 0, len(shots))
-		for _, shot := range shots {
-			summaries = append(summaries, multicamShotSummary{
-				CameraIndex: shot.CameraIndex + 1,
-				Start:       round(shot.Start, 3),
-				End:         round(shot.End, 3),
+			send(progressEvent{
+				Error:              err.Error(),
+				PlanPath:           result.PlanPath,
+				TimingWarnings:     result.TimingWarnings,
+				RenderTimingMode:   result.RenderTimingMode,
+				RenderAssemblyMode: result.RenderAssemblyMode,
+				UniqueVideoInputs:  result.UniqueVideoInputs,
+				RenderSegmentCount: result.RenderSegmentCount,
 			})
+			return
 		}
+		summaries := buildMulticamShotSummariesFromSegments(result.Shots, result.RenderSegments)
 		send(progressEvent{
-			Done:       true,
-			OutputPath: outputPath,
-			Duration:   elapsed.String(),
-			Command:    cmdString,
-			Shots:      summaries,
-			TotalTime:  round(totalSeconds, 3),
-			Message:    "render complete",
+			Done:                true,
+			OutputPath:          result.OutputPath,
+			Duration:            result.Elapsed.String(),
+			Command:             result.Command,
+			Shots:               summaries,
+			RenderSegments:      result.RenderSegments,
+			TotalTime:           round(result.TotalSeconds, 3),
+			PlanPath:            result.PlanPath,
+			AudioTrimStart:      round(result.AudioTrimStart, 3),
+			AudioTrimEnd:        round(result.AudioTrimEnd, 3),
+			PreviewMode:         result.PreviewMode,
+			PreviewWindowStart:  round(result.PreviewWindowStart, 3),
+			PreviewWindowEnd:    round(result.PreviewWindowEnd, 3),
+			PreviewBoundary:     round(result.PreviewBoundary, 3),
+			TimingWarnings:      result.TimingWarnings,
+			AssemblyAICachePath: result.AssemblyAICachePath,
+			AssemblyAICacheUsed: result.AssemblyAICacheUsed,
+			RenderTimingMode:    result.RenderTimingMode,
+			RenderAssemblyMode:  result.RenderAssemblyMode,
+			UniqueVideoInputs:   result.UniqueVideoInputs,
+			RenderSegmentCount:  result.RenderSegmentCount,
+			Message:             "render complete",
 		})
 	})
 }
 
-func (a *App) handlePlanShorts(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
+func buildMulticamRenderSegmentSummaries(shots []shotSegment, cameraPaths []string, measured []multicamCameraResult, parts []flattenedMulticamPart) []multicamRenderSegmentSummary {
+	segments := make([]multicamRenderSegmentSummary, 0, len(shots))
+	for _, shot := range shots {
+		if shot.CameraIndex < 0 || shot.CameraIndex >= len(cameraPaths) {
+			continue
+		}
+		path := strings.TrimSpace(cameraPaths[shot.CameraIndex])
+		if path == "" {
+			continue
+		}
+		part := partInfoForPath(path, parts, shot.CameraIndex)
+		metrics, _ := measuredMetricsForPath(path, measured)
+		masterStart, masterEnd := shotMasterTimes(shot)
+		sourceStart := masterStart - metrics.DelaySeconds
+		sourceEnd := masterEnd - metrics.DelaySeconds
+		if sourceStart < 0 {
+			sourceStart = 0
+		}
+		if sourceEnd < sourceStart {
+			sourceEnd = sourceStart
+		}
+		role := part.Role
+		if role == "" {
+			role = "standard"
+		}
+		sourceType := part.SourceType
+		if sourceType == "" {
+			sourceType = "standard"
+		}
+		segments = append(segments, multicamRenderSegmentSummary{
+			TrackIndex:      part.TrackIndex,
+			TrackSlot:       part.TrackSlot,
+			PartIndex:       part.PartIndex,
+			SourceType:      sourceType,
+			Role:            role,
+			Path:            path,
+			TimelineStart:   round(shot.Start, 3),
+			TimelineEnd:     round(shot.End, 3),
+			MasterStart:     round(masterStart, 3),
+			MasterEnd:       round(masterEnd, 3),
+			SourceStart:     round(sourceStart, 3),
+			SourceEnd:       round(sourceEnd, 3),
+			BaseTrackSlot:   part.TrackSlot,
+			SelectionReason: multicamSelectionReason(part),
+		})
 	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
+	return segments
+}
+
+func multicamSelectionReason(part flattenedMulticamPart) string {
+	if part.SourceType == "horizontal-dual" {
+		return "cam3-insert"
+	}
+	return "base-camera"
+}
+
+func shotMasterTimes(shot shotSegment) (float64, float64) {
+	if shot.MasterEnd > shot.MasterStart {
+		return shot.MasterStart, shot.MasterEnd
+	}
+	return shot.Start, shot.End
+}
+
+func resolveMulticamPreviewWindow(req multicamRenderRequest, analyses []multicamAnalysis, masterDuration float64) (float64, float64, float64, []string) {
+	mode := strings.TrimSpace(strings.ToLower(req.PreviewMode))
+	if req.PreviewSeconds <= 0 || masterDuration <= 0 {
+		return 0, masterDuration, 0, nil
+	}
+	if mode != "cuts" {
+		start := firstAvailableMulticamMasterStart(analyses)
+		if start > masterDuration {
+			start = 0
+		}
+		end := math.Min(masterDuration, start+req.PreviewSeconds)
+		return start, end, 0, nil
 	}
 
-	var req shortsPlanRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
+	boundary := firstMulticamPartBoundary(analyses)
+	warnings := []string{}
+	if boundary <= 0 {
+		start := firstAvailableMulticamMasterStart(analyses)
+		if start > masterDuration {
+			start = 0
+		}
+		end := math.Min(masterDuration, start+req.PreviewSeconds)
+		warnings = append(warnings, "previewMode=cuts: no part boundary found, falling back to preview from timeline start")
+		return start, end, 0, warnings
 	}
-	req = normalizeShortsPlanRequest(req)
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
+
+	halfWindow := req.PreviewSeconds / 2
+	if halfWindow <= 0 {
+		halfWindow = 120
 	}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-			a.writeError(w, http.StatusBadRequest, err.Error())
-			return
+	start := boundary - halfWindow
+	end := boundary + halfWindow
+	if start < 0 {
+		end = math.Min(masterDuration, end-start)
+		start = 0
+	}
+	if end > masterDuration {
+		start = math.Max(0, start-(end-masterDuration))
+		end = masterDuration
+	}
+	if end <= start {
+		end = math.Min(masterDuration, start+req.PreviewSeconds)
+	}
+	return start, end, boundary, warnings
+}
+
+func firstAvailableMulticamMasterStart(analyses []multicamAnalysis) float64 {
+	best := math.MaxFloat64
+	for _, camera := range analyses {
+		if camera.Metrics.VideoDuration <= 0 && camera.Meta.Duration <= 0 {
+			continue
+		}
+		start := camera.Metrics.DelaySeconds
+		if start < 0 {
+			start = 0
+		}
+		if start < best {
+			best = start
+		}
+	}
+	if best == math.MaxFloat64 {
+		return 0
+	}
+	return best
+}
+
+func normalizeMulticamPartChainResults(results []multicamCameraResult) []multicamCameraResult {
+	return results
+}
+
+func multicamPartChainWarnings(analyses []multicamAnalysis) []string {
+	if len(analyses) == 0 {
+		return nil
+	}
+	byTrack := map[int][]int{}
+	for index, analysis := range analyses {
+		if analysis.TrackSlot <= 0 || analysis.PartIndex <= 0 {
+			continue
+		}
+		if normalizeMulticamSourceType(analysis.SourceType, analysis.TrackSlot) != "standard" {
+			continue
+		}
+		duration := analysis.Meta.Duration
+		if duration <= 0 {
+			duration = analysis.Metrics.VideoDuration
+		}
+		if duration <= 0 {
+			continue
+		}
+		byTrack[analysis.TrackSlot] = append(byTrack[analysis.TrackSlot], index)
+	}
+
+	warnings := []string{}
+	for _, indexes := range byTrack {
+		sort.Slice(indexes, func(i, j int) bool {
+			return analyses[indexes[i]].PartIndex < analyses[indexes[j]].PartIndex
+		})
+		for i := 0; i < len(indexes)-1; i++ {
+			currentIndex := indexes[i]
+			nextIndex := indexes[i+1]
+			current := analyses[currentIndex]
+			next := analyses[nextIndex]
+			if next.PartIndex != current.PartIndex+1 {
+				continue
+			}
+			duration := current.Meta.Duration
+			if duration <= 0 {
+				duration = current.Metrics.VideoDuration
+			}
+			expectedNextDelay := current.Metrics.DelaySeconds + duration
+			gap := next.Metrics.DelaySeconds - expectedNextDelay
+			if math.Abs(gap) <= 30 {
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf(
+				"camera %d part gap between part %d and %d: %.3fs (kept measured offsets)",
+				current.TrackSlot,
+				current.PartIndex,
+				next.PartIndex,
+				gap,
+			))
+		}
+	}
+	return warnings
+}
+
+func firstMulticamPartBoundary(analyses []multicamAnalysis) float64 {
+	best := math.MaxFloat64
+	for _, camera := range analyses {
+		if camera.PartIndex <= 1 {
+			continue
+		}
+		boundary := camera.Metrics.DelaySeconds
+		if boundary > 0 && boundary < best {
+			best = boundary
+		}
+	}
+	if best == math.MaxFloat64 {
+		return 0
+	}
+	return best
+}
+
+func trimShotSegmentsToMasterWindow(shots []shotSegment, start, end float64) []shotSegment {
+	if end <= start {
+		return nil
+	}
+	trimmed := make([]shotSegment, 0, len(shots))
+	for _, shot := range shots {
+		masterStart, masterEnd := shotMasterTimes(shot)
+		clampedStart := math.Max(masterStart, start)
+		clampedEnd := math.Min(masterEnd, end)
+		if clampedEnd <= clampedStart {
+			continue
+		}
+		trimmed = append(trimmed, shotSegment{
+			CameraIndex: shot.CameraIndex,
+			Start:       clampedStart,
+			End:         clampedEnd,
+			MasterStart: clampedStart,
+			MasterEnd:   clampedEnd,
+		})
+	}
+	return trimmed
+}
+
+func (a *App) analyzeMulticamPartMetrics(path, masterAudioPath string, part flattenedMulticamPart, measured []multicamCameraResult, expectedStartByTrack map[int]float64, analyzeSeconds, maxLagSeconds float64) (syncMetrics, bool, error) {
+	if maxLagSeconds <= 0 {
+		maxLagSeconds = defaultMulticamMaxLag
+	}
+	trackSlot := part.TrackSlot
+	if trackSlot <= 0 {
+		trackSlot = part.TrackIndex + 1
+	}
+	expectedStart, hasExpectedStart := expectedStartByTrack[trackSlot]
+
+	if metrics, ok := measuredMetricsForPart(path, trackSlot, part.PartIndex, measured); ok {
+		if duration, err := a.probeDuration(path); err == nil && duration > 0 {
+			metrics.VideoDuration = duration
+		}
+		if !hasExpectedStart || part.PartIndex <= 1 || metrics.DelaySeconds >= expectedStart-maxLagSeconds {
+			expectedStartByTrack[trackSlot] = math.Max(expectedStart, metrics.DelaySeconds+metrics.VideoDuration)
+			return metrics, true, nil
 		}
 	}
 
-	response, err := a.buildShortsPlanResponse(req, nil)
+	var (
+		metrics syncMetrics
+		err     error
+	)
+	if hasExpectedStart && part.PartIndex > 1 {
+		metrics, err = a.analyzeSyncAroundMaster(path, masterAudioPath, expectedStart, analyzeSeconds, maxLagSeconds)
+	} else {
+		metrics, err = a.analyzeSync(path, masterAudioPath, analyzeSeconds, maxLagSeconds)
+	}
 	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return syncMetrics{}, false, err
 	}
-	a.writeJSON(w, http.StatusOK, response)
+	expectedStartByTrack[trackSlot] = math.Max(expectedStart, metrics.DelaySeconds+metrics.VideoDuration)
+	return metrics, false, nil
 }
 
-func (a *App) handlePlanShortsStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
+func compileMulticamTiming(shots []shotSegment, cameras []multicamAnalysis) ([]shotSegment, []compiledMulticamSegment, float64, float64, float64, []string) {
+	compiledShots := make([]shotSegment, 0, len(shots))
+	compiledSegments := make([]compiledMulticamSegment, 0, len(shots))
+	warnings := []string{}
+	outputCursor := 0.0
+	audioTrimStart := 0.0
+	audioTrimEnd := 0.0
 
-	var req shortsPlanRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	req = normalizeShortsPlanRequest(req)
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-			a.writeError(w, http.StatusBadRequest, err.Error())
-			return
+	for _, shot := range shots {
+		if shot.CameraIndex < 0 || shot.CameraIndex >= len(cameras) {
+			warnings = append(warnings, fmt.Sprintf("skip segment with invalid camera index %d", shot.CameraIndex+1))
+			continue
 		}
-	}
+		camera := cameras[shot.CameraIndex]
+		masterStart, masterEnd := shotMasterTimes(shot)
+		sourceStart := masterStart - camera.Metrics.DelaySeconds
+		sourceEnd := masterEnd - camera.Metrics.DelaySeconds
 
-	streamJSON(w, func(send func(progressEvent)) {
-		response, err := a.buildShortsPlanResponse(req, send)
-		if err != nil {
-			send(progressEvent{Error: err.Error()})
-			return
+		if sourceStart < 0 {
+			masterStart -= sourceStart
+			sourceStart = 0
+			warnings = append(warnings, fmt.Sprintf("%s: clamped negative source start to 0", camera.Source))
 		}
-		send(progressEvent{
-			Done:       true,
-			Percent:    100,
-			Message:    "shorts plan complete",
-			ShortsPlan: &response,
+		if camera.Meta.Duration > 0 && sourceEnd > camera.Meta.Duration {
+			delta := sourceEnd - camera.Meta.Duration
+			masterEnd -= delta
+			sourceEnd = camera.Meta.Duration
+			warnings = append(warnings, fmt.Sprintf("%s: clamped source end to probed duration", camera.Source))
+		}
+		if sourceEnd <= sourceStart || masterEnd <= masterStart {
+			warnings = append(warnings, fmt.Sprintf("%s: skipped empty timing segment", camera.Source))
+			continue
+		}
+		if camera.PartIndex <= 1 && sourceStart > 0.5 && math.Abs(masterStart-camera.Metrics.DelaySeconds) <= 0.5 {
+			warnings = append(warnings, fmt.Sprintf("%s: first-part segment starts %.3fs into source at camera coverage start; check edit-list/timecode interpretation", camera.Source, sourceStart))
+		}
+
+		sourceDuration := sourceEnd - sourceStart
+		masterDuration := masterEnd - masterStart
+		if math.Abs(sourceDuration-masterDuration) > 0.02 {
+			warnings = append(warnings, fmt.Sprintf("%s: source/audio duration mismatch %.3fs vs %.3fs", camera.Source, sourceDuration, masterDuration))
+		}
+		if len(compiledSegments) > 0 {
+			previousMasterEnd := compiledSegments[len(compiledSegments)-1].Summary.MasterEnd
+			delta := masterStart - previousMasterEnd
+			if math.Abs(delta) > 0.03 {
+				warnings = append(warnings, fmt.Sprintf("master timeline discontinuity before %s: %.3fs", camera.Source, delta))
+			}
+		}
+
+		outputStart := outputCursor
+		outputEnd := outputCursor + masterDuration
+		outputCursor = outputEnd
+		if len(compiledSegments) == 0 {
+			audioTrimStart = masterStart
+		}
+		audioTrimEnd = masterEnd
+
+		role := strings.TrimSpace(camera.Role)
+		if role == "" {
+			role = "standard"
+		}
+		sourceType := strings.TrimSpace(camera.SourceType)
+		if sourceType == "" {
+			sourceType = "standard"
+		}
+
+		compiledShot := shotSegment{
+			CameraIndex: shot.CameraIndex,
+			Start:       outputStart,
+			End:         outputEnd,
+			MasterStart: masterStart,
+			MasterEnd:   masterEnd,
+		}
+		compiledShots = append(compiledShots, compiledShot)
+		compiledSegments = append(compiledSegments, compiledMulticamSegment{
+			CameraIndex: shot.CameraIndex,
+			Summary: multicamRenderSegmentSummary{
+				TrackIndex:      camera.TrackSlot - 1,
+				TrackSlot:       camera.TrackSlot,
+				PartIndex:       camera.PartIndex,
+				SourceType:      sourceType,
+				Role:            role,
+				Path:            camera.Source,
+				TimelineStart:   round(outputStart, 3),
+				TimelineEnd:     round(outputEnd, 3),
+				MasterStart:     round(masterStart, 3),
+				MasterEnd:       round(masterEnd, 3),
+				SourceStart:     round(sourceStart, 3),
+				SourceEnd:       round(sourceEnd, 3),
+				BaseTrackSlot:   camera.TrackSlot,
+				SelectionReason: multicamSelectionReason(flattenedMulticamPart{SourceType: sourceType}),
+				DelaySeconds:    round(camera.Metrics.DelaySeconds, 3),
+			},
 		})
-	})
+	}
+
+	return compiledShots, compiledSegments, outputCursor, audioTrimStart, audioTrimEnd, warnings
 }
 
-func (a *App) handleRenderShorts(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
+func buildMulticamShotSummaries(shots []shotSegment) []multicamShotSummary {
+	return buildMulticamShotSummariesFromSegments(shots, nil)
+}
 
-	var req shortsRenderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-			a.writeError(w, http.StatusBadRequest, err.Error())
-			return
+func buildMulticamShotSummariesFromSegments(shots []shotSegment, renderSegments []multicamRenderSegmentSummary) []multicamShotSummary {
+	summaries := make([]multicamShotSummary, 0, len(shots))
+	for index, shot := range shots {
+		cameraIndex := shot.CameraIndex + 1
+		if index < len(renderSegments) && renderSegments[index].TrackSlot > 0 {
+			cameraIndex = renderSegments[index].TrackSlot
 		}
+		summaries = append(summaries, multicamShotSummary{
+			CameraIndex: cameraIndex,
+			Start:       round(shot.Start, 3),
+			End:         round(shot.End, 3),
+		})
 	}
+	return summaries
+}
 
-	response, err := a.renderShorts(req, nil)
+func writeMulticamRenderPlan(result multicamRenderResult) (string, error) {
+	if strings.TrimSpace(result.OutputPath) == "" {
+		return "", errors.New("missing output path")
+	}
+	ext := filepath.Ext(result.OutputPath)
+	base := strings.TrimSuffix(result.OutputPath, ext)
+	planPath := base + "_plan.json"
+	payload := struct {
+		GeneratedAt         string                         `json:"generatedAt"`
+		OutputPath          string                         `json:"outputPath"`
+		Command             string                         `json:"command,omitempty"`
+		TotalSeconds        float64                        `json:"totalSeconds"`
+		AudioTrimStart      float64                        `json:"audioTrimStart"`
+		AudioTrimEnd        float64                        `json:"audioTrimEnd"`
+		PreviewMode         string                         `json:"previewMode,omitempty"`
+		PreviewWindowStart  float64                        `json:"previewWindowStart,omitempty"`
+		PreviewWindowEnd    float64                        `json:"previewWindowEnd,omitempty"`
+		PreviewBoundary     float64                        `json:"previewBoundary,omitempty"`
+		TimingWarnings      []string                       `json:"timingWarnings,omitempty"`
+		AssemblyAICachePath string                         `json:"assemblyAiCachePath,omitempty"`
+		AssemblyAICacheUsed bool                           `json:"assemblyAiCacheUsed"`
+		RenderTimingMode    string                         `json:"renderTimingMode,omitempty"`
+		RenderAssemblyMode  string                         `json:"renderAssemblyMode,omitempty"`
+		UniqueVideoInputs   int                            `json:"uniqueVideoInputs,omitempty"`
+		RenderSegmentCount  int                            `json:"renderSegmentCount,omitempty"`
+		RenderStatus        string                         `json:"renderStatus,omitempty"`
+		RenderError         string                         `json:"renderError,omitempty"`
+		FilterGraph         string                         `json:"filterGraph,omitempty"`
+		Shots               []multicamShotSummary          `json:"shots"`
+		RenderSegments      []multicamRenderSegmentSummary `json:"renderSegments"`
+		TimingContract      string                         `json:"timingContract"`
+	}{
+		GeneratedAt:         time.Now().Format(time.RFC3339),
+		OutputPath:          result.OutputPath,
+		Command:             result.Command,
+		TotalSeconds:        round(result.TotalSeconds, 3),
+		AudioTrimStart:      round(result.AudioTrimStart, 3),
+		AudioTrimEnd:        round(result.AudioTrimEnd, 3),
+		PreviewMode:         result.PreviewMode,
+		PreviewWindowStart:  round(result.PreviewWindowStart, 3),
+		PreviewWindowEnd:    round(result.PreviewWindowEnd, 3),
+		PreviewBoundary:     round(result.PreviewBoundary, 3),
+		TimingWarnings:      result.TimingWarnings,
+		AssemblyAICachePath: result.AssemblyAICachePath,
+		AssemblyAICacheUsed: result.AssemblyAICacheUsed,
+		RenderTimingMode:    result.RenderTimingMode,
+		RenderAssemblyMode:  result.RenderAssemblyMode,
+		UniqueVideoInputs:   result.UniqueVideoInputs,
+		RenderSegmentCount:  result.RenderSegmentCount,
+		RenderStatus:        result.RenderStatus,
+		RenderError:         result.RenderError,
+		FilterGraph:         result.FilterGraph,
+		Shots:               buildMulticamShotSummariesFromSegments(result.Shots, result.RenderSegments),
+		RenderSegments:      result.RenderSegments,
+		TimingContract:      "timelineStart/timelineEnd are compact output time; masterStart/masterEnd are absolute master-audio time; sourceStart/sourceEnd = master time - part offset; each video segment is paired with its own master-audio trim before concat.",
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return "", err
 	}
-	a.writeJSON(w, http.StatusOK, response)
-}
-
-func (a *App) handleRenderShortsStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
+	if err := os.WriteFile(planPath, data, 0644); err != nil {
+		return "", err
 	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
-
-	var req shortsRenderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-			a.writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-
-	streamJSON(w, func(send func(progressEvent)) {
-		response, err := a.renderShorts(req, send)
-		if err != nil {
-			send(progressEvent{Error: err.Error()})
-			return
-		}
-		send(progressEvent{
-			Done:     true,
-			Message:  "shorts render complete",
-			PlanPath: response.PlanPath,
-			Files:    response.Files,
-			Failed:   response.Failed,
-			Rendered: response.RenderedCount,
-			Duration: response.Duration,
-		})
-	})
-}
-
-func (a *App) handleRenderFullCaptions(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
-
-	var req fullCaptionsRenderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-			a.writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-
-	response, err := a.renderFullCaptions(req, nil)
-	if err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	a.writeJSON(w, http.StatusOK, response)
-}
-
-func (a *App) handleRenderFullCaptionsStream(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		a.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if err := a.ensureTools(); err != nil {
-		a.writeError(w, http.StatusFailedDependency, err.Error())
-		return
-	}
-
-	var req fullCaptionsRenderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		a.writeError(w, http.StatusBadRequest, "invalid JSON body")
-		return
-	}
-	if err := validateExistingFile(req.VideoPath, "videoPath"); err != nil {
-		a.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		if err := validateExistingFile(req.AudioPath, "audioPath"); err != nil {
-			a.writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-
-	streamJSON(w, func(send func(progressEvent)) {
-		response, err := a.renderFullCaptions(req, send)
-		if err != nil {
-			send(progressEvent{Error: err.Error()})
-			return
-		}
-		send(progressEvent{
-			Done:             true,
-			Percent:          100,
-			Message:          "full captions complete",
-			OutputPath:       response.OutputPath,
-			Duration:         response.Duration,
-			TranscriptSource: response.TranscriptSource,
-			SRTPath:          response.SRTPath,
-			TextPath:         response.TextPath,
-			ASSPath:          response.ASSPath,
-		})
-	})
+	return planPath, nil
 }
 
 func (a *App) analyzeSync(videoPath, audioPath string, analyzeSeconds, maxLagSeconds float64) (syncMetrics, error) {
+	return a.analyzeSyncInWindow(videoPath, audioPath, 0, analyzeSeconds, maxLagSeconds, false)
+}
+
+func (a *App) analyzeSyncAroundMaster(videoPath, audioPath string, masterStartHint, analyzeSeconds, maxLagSeconds float64) (syncMetrics, error) {
+	return a.analyzeSyncInWindow(videoPath, audioPath, masterStartHint, analyzeSeconds, maxLagSeconds, true)
+}
+
+func (a *App) analyzeSyncInWindow(videoPath, audioPath string, masterStartHint, analyzeSeconds, maxLagSeconds float64, useMasterHint bool) (syncMetrics, error) {
 	stagedVideoPath, cleanupVideo, err := stageInputPathForWindows(videoPath)
 	if err != nil {
 		return syncMetrics{}, err
@@ -1399,11 +1366,16 @@ func (a *App) analyzeSync(videoPath, audioPath string, analyzeSeconds, maxLagSec
 		return syncMetrics{}, errors.New("files are too short for analysis")
 	}
 
+	audioStart, audioWindowDuration := syncAnalysisAudioWindow(audioDuration, windowDuration, masterStartHint, maxLagSeconds, useMasterHint)
+	if useMasterHint && audioWindowDuration <= 1 {
+		return syncMetrics{}, errors.New("master audio window is too short for analysis")
+	}
+
 	videoEnv, err := a.extractLegacyEnvelope(stagedVideoPath, windowDuration)
 	if err != nil {
 		return syncMetrics{}, fmt.Errorf("extract video audio: %w", err)
 	}
-	audioEnv, err := a.extractLegacyEnvelope(stagedAudioPath, windowDuration)
+	audioEnv, err := a.extractLegacyEnvelopeRange(stagedAudioPath, audioStart, audioWindowDuration)
 	if err != nil {
 		return syncMetrics{}, fmt.Errorf("extract master audio: %w", err)
 	}
@@ -1411,12 +1383,13 @@ func (a *App) analyzeSync(videoPath, audioPath string, analyzeSeconds, maxLagSec
 		return syncMetrics{}, errors.New("not enough audio signal to analyze")
 	}
 	legacyDelay := findLegacyDelay(audioEnv, videoEnv)
-	delaySec := legacyDelay
+	delaySec := audioStart + legacyDelay
 	confidence := 0.75
+	validationWarning := ""
 
 	videoPCM, err := a.extractPCM(stagedVideoPath, windowDuration)
 	if err == nil {
-		audioPCM, err := a.extractPCM(stagedAudioPath, windowDuration)
+		audioPCM, err := a.extractPCMRange(stagedAudioPath, audioStart, audioWindowDuration)
 		if err == nil {
 			coarseVideo := buildEnvelope(videoPCM, coarseWindowSamples)
 			coarseAudio := buildEnvelope(audioPCM, coarseWindowSamples)
@@ -1444,8 +1417,9 @@ func (a *App) analyzeSync(videoPath, audioPath string, analyzeSeconds, maxLagSec
 				}
 				hybridFineRadius := int(math.Round(0.18 / fineStepSec))
 				fineLag, fineScore := bestLagAround(fineAudio, fineVideo, fineCenter, hybridFineRadius)
-				modernDelay := float64(fineLag) * fineStepSec
+				modernDelay := audioStart + float64(fineLag)*fineStepSec
 
+				legacyDelay = audioStart + legacyDelay
 				delta := math.Abs(modernDelay - legacyDelay)
 				if delta <= 0.12 {
 					delaySec = (legacyDelay * 0.7) + (modernDelay * 0.3)
@@ -1457,21 +1431,244 @@ func (a *App) analyzeSync(videoPath, audioPath string, analyzeSeconds, maxLagSec
 					delaySec = legacyDelay
 					confidence = 0.68
 				}
+
+				refinedDelay, validationConfidence, warning, ok := validateSyncDelayConsensus(coarseAudio, coarseVideo, audioStart, delaySec, coarseStepSec)
+				if ok {
+					delaySec = refinedDelay
+					if validationConfidence < confidence {
+						confidence = validationConfidence
+					}
+				}
+				if warning != "" {
+					validationWarning = warning
+					if confidence > validationConfidence {
+						confidence = validationConfidence
+					}
+				}
 			}
 		}
 	}
 
 	return syncMetrics{
-		DelaySeconds:  round(delaySec, 3),
-		Confidence:    confidence,
-		VideoDuration: videoDuration,
-		AudioDuration: audioDuration,
+		DelaySeconds:      round(delaySec, 3),
+		Confidence:        round(confidence, 3),
+		VideoDuration:     videoDuration,
+		AudioDuration:     audioDuration,
+		ValidationWarning: validationWarning,
 	}, nil
 }
 
+func syncAnalysisAudioWindow(audioDuration, windowDuration, masterStartHint, maxLagSeconds float64, useMasterHint bool) (float64, float64) {
+	audioStart := 0.0
+	audioWindowDuration := windowDuration
+	if useMasterHint {
+		audioStart = math.Max(0, masterStartHint-maxLagSeconds)
+		audioWindowDuration = windowDuration + maxLagSeconds
+		if masterStartHint >= maxLagSeconds {
+			audioWindowDuration += maxLagSeconds
+		} else {
+			audioWindowDuration += masterStartHint
+		}
+		if audioStart+audioWindowDuration > audioDuration {
+			audioWindowDuration = audioDuration - audioStart
+		}
+		return audioStart, audioWindowDuration
+	}
+	if maxLagSeconds > 0 {
+		audioWindowDuration = minFloat(audioDuration, windowDuration+maxLagSeconds)
+		if audioWindowDuration <= windowDuration {
+			audioWindowDuration = windowDuration
+		}
+	}
+	return audioStart, audioWindowDuration
+}
+
+type syncConsensusCandidate struct {
+	SourceStart float64
+	Delay       float64
+	Score       float64
+}
+
+func validateSyncDelayConsensus(reference, candidate []float64, audioStart, initialDelay, stepSec float64) (float64, float64, string, bool) {
+	if len(reference) == 0 || len(candidate) == 0 || stepSec <= 0 {
+		return initialDelay, 0.55, "", false
+	}
+	videoSeconds := float64(len(candidate)) * stepSec
+	if videoSeconds < 90 {
+		return initialDelay, 0.75, "", false
+	}
+
+	windowSec := 45.0
+	if videoSeconds < 150 {
+		windowSec = 30
+	}
+	windowBins := int(math.Round(windowSec / stepSec))
+	if windowBins <= 8 || windowBins >= len(candidate) {
+		return initialDelay, 0.75, "", false
+	}
+
+	starts := []float64{0, videoSeconds * 0.33, videoSeconds * 0.66}
+	if videoSeconds >= 240 {
+		starts = []float64{0, videoSeconds * 0.25, videoSeconds * 0.5, videoSeconds * 0.75}
+	}
+	lagStep := int(math.Round(0.25 / stepSec))
+	if lagStep < 1 {
+		lagStep = 1
+	}
+
+	candidates := make([]syncConsensusCandidate, 0, len(starts))
+	initialLag := int(math.Round((initialDelay - audioStart) / stepSec))
+	initialMatches := 0
+	for _, startSec := range starts {
+		startBin := int(math.Round(startSec / stepSec))
+		if startBin < 0 {
+			startBin = 0
+		}
+		if startBin+windowBins > len(candidate) {
+			startBin = len(candidate) - windowBins
+		}
+		if startBin < 0 {
+			continue
+		}
+		initialScore := scoreLagRange(reference, candidate, initialLag, startBin, startBin+windowBins)
+		if initialScore >= syncConsensusMinScore {
+			initialMatches++
+		}
+
+		bestLag := 0
+		bestScore := -math.MaxFloat64
+		maxLag := len(reference) - (startBin + windowBins)
+		for lag := 0; lag <= maxLag; lag += lagStep {
+			score := scoreLagRange(reference, candidate, lag, startBin, startBin+windowBins)
+			if score > bestScore {
+				bestScore = score
+				bestLag = lag
+			}
+		}
+		if bestScore <= -math.MaxFloat64/2 {
+			continue
+		}
+		candidates = append(candidates, syncConsensusCandidate{
+			SourceStart: float64(startBin) * stepSec,
+			Delay:       audioStart + float64(bestLag)*stepSec,
+			Score:       bestScore,
+		})
+	}
+	if len(candidates) < 2 {
+		return initialDelay, 0.55, "sync validation skipped: not enough audio windows", false
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if math.Abs(candidates[i].Score-candidates[j].Score) > 0.0001 {
+			return candidates[i].Score > candidates[j].Score
+		}
+		return math.Abs(candidates[i].Delay-initialDelay) < math.Abs(candidates[j].Delay-initialDelay)
+	})
+
+	const clusterTolerance = 8.0
+	bestCluster := []syncConsensusCandidate(nil)
+	bestClusterScore := -math.MaxFloat64
+	for _, seed := range candidates {
+		cluster := []syncConsensusCandidate{}
+		var scoreSum float64
+		for _, candidate := range candidates {
+			if math.Abs(candidate.Delay-seed.Delay) <= clusterTolerance {
+				cluster = append(cluster, candidate)
+				scoreSum += candidate.Score
+			}
+		}
+		if len(cluster) > len(bestCluster) || (len(cluster) == len(bestCluster) && scoreSum > bestClusterScore) {
+			bestCluster = cluster
+			bestClusterScore = scoreSum
+		}
+	}
+
+	if initialMatches >= 2 {
+		return initialDelay, 0.92, "", false
+	}
+
+	if len(bestCluster) >= 2 {
+		var weightedDelay float64
+		var weightSum float64
+		for _, candidate := range bestCluster {
+			weight := math.Max(candidate.Score, 0.01)
+			weightedDelay += candidate.Delay * weight
+			weightSum += weight
+		}
+		if weightSum > 0 {
+			refined := weightedDelay / weightSum
+			if math.Abs(refined-initialDelay) > clusterTolerance {
+				warning := fmt.Sprintf("sync offset refined by multi-window consensus: %.3fs -> %.3fs", initialDelay, refined)
+				return refined, 0.74, warning, true
+			}
+		}
+	}
+
+	if len(candidates) > 0 && math.Abs(candidates[0].Delay-initialDelay) > clusterTolerance {
+		warning := fmt.Sprintf("sync offset replaced by strongest multi-window candidate: %.3fs -> %.3fs; candidates: %s", initialDelay, candidates[0].Delay, syncConsensusCandidateSummary(candidates))
+		return candidates[0].Delay, 0.62, warning, true
+	}
+
+	if len(candidates) > 0 {
+		warning := fmt.Sprintf("sync offset has weak multi-window support; candidates: %s", syncConsensusCandidateSummary(candidates))
+		return initialDelay, 0.62, warning, false
+	}
+
+	return initialDelay, 0.55, "sync offset is not stable across source windows", false
+}
+
+func syncConsensusCandidateSummary(candidates []syncConsensusCandidate) string {
+	summary := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		summary = append(summary, fmt.Sprintf("%.1fs@%.2f", candidate.Delay, candidate.Score))
+	}
+	return strings.Join(summary, ", ")
+}
+
+func scoreLagRange(reference, candidate []float64, lag, start, end int) float64 {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(candidate) {
+		end = len(candidate)
+	}
+	if end-start <= 8 {
+		return -math.MaxFloat64
+	}
+	refStart := start + lag
+	refEnd := end + lag
+	if refStart < 0 || refEnd > len(reference) {
+		return -math.MaxFloat64
+	}
+
+	var sum float64
+	var normRef float64
+	var normCand float64
+	for i := start; i < end; i++ {
+		ref := reference[i+lag]
+		cand := candidate[i]
+		sum += ref * cand
+		normRef += ref * ref
+		normCand += cand * cand
+	}
+	if normRef == 0 || normCand == 0 {
+		return -math.MaxFloat64
+	}
+	return sum / math.Sqrt(normRef*normCand)
+}
+
 func (a *App) extractLegacyEnvelope(path string, duration float64) ([]float64, error) {
+	return a.extractLegacyEnvelopeRange(path, 0, duration)
+}
+
+func (a *App) extractLegacyEnvelopeRange(path string, start, duration float64) ([]float64, error) {
 	args := []string{
 		"-v", "error",
+	}
+	if start > 0 {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", start))
+	}
+	args = append(args,
 		"-t", fmt.Sprintf("%.3f", duration),
 		"-i", path,
 		"-vn",
@@ -1481,7 +1678,7 @@ func (a *App) extractLegacyEnvelope(path string, duration float64) ([]float64, e
 		"-ar", "8000",
 		"-f", "s16le",
 		"pipe:1",
-	}
+	)
 	cmd := newCommand(a.ffmpegPath, args...)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -1611,8 +1808,17 @@ func findLegacyDelay(envA, envV []float64) float64 {
 }
 
 func (a *App) extractPCM(path string, duration float64) ([]int16, error) {
+	return a.extractPCMRange(path, 0, duration)
+}
+
+func (a *App) extractPCMRange(path string, start, duration float64) ([]int16, error) {
 	args := []string{
 		"-v", "error",
+	}
+	if start > 0 {
+		args = append(args, "-ss", fmt.Sprintf("%.3f", start))
+	}
+	args = append(args,
 		"-t", fmt.Sprintf("%.3f", duration),
 		"-i", path,
 		"-vn",
@@ -1622,7 +1828,7 @@ func (a *App) extractPCM(path string, duration float64) ([]int16, error) {
 		"-ar", strconv.Itoa(defaultSampleRate),
 		"-f", "s16le",
 		"pipe:1",
-	}
+	)
 	cmd := newCommand(a.ffmpegPath, args...)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -1743,10 +1949,10 @@ func scoreLag(reference, candidate []float64, lag int) float64 {
 	return sum / math.Sqrt(normRef*normCand)
 }
 
-func (a *App) renderMulticam(req multicamRenderRequest, send func(progressEvent)) (string, string, time.Duration, []shotSegment, float64, error) {
+func (a *App) renderMulticam(req multicamRenderRequest, send func(progressEvent)) (multicamRenderResult, error) {
 	backend, err := a.resolveExecutionPlan(req.ExecutionMode, req.RemoteAddress, req.RemoteSecret, req.RemoteClientPath, true)
 	if err != nil {
-		return "", "", 0, nil, 0, err
+		return multicamRenderResult{}, err
 	}
 	if backend.Cleanup != nil {
 		defer backend.Cleanup()
@@ -1772,45 +1978,52 @@ func (a *App) renderMulticam(req multicamRenderRequest, send func(progressEvent)
 	stagingRoot := ensureOutputStagingRoot(filepath.Dir(outputPath))
 	stagedMasterAudioPath, cleanupMasterAudio, err := stageInputPathForWindowsInDir(req.MasterAudioPath, stagingRoot)
 	if err != nil {
-		return "", "", 0, nil, 0, err
+		return multicamRenderResult{}, err
 	}
 	defer cleanupMasterAudio()
 
-	stagedOutputPath, finalizeOutput, cleanupOutput, err := stageOutputPathForWindows(outputPath, stagingRoot)
+	stagedOutputPath, finalizeOutput, cleanupOutput, err := stageAtomicMulticamOutputPath(outputPath, stagingRoot)
 	if err != nil {
-		return "", "", 0, nil, 0, err
+		return multicamRenderResult{}, err
 	}
 	defer cleanupOutput()
+	cameraPaths, parts := applyFlattenedMulticamParts(req.CameraPaths, req.CameraTracks)
+	req.CameraPaths = cameraPaths
+	req.MeasuredCameras = normalizeMulticamPartChainResults(req.MeasuredCameras)
+	req.PrimaryCamera = 1
+	req.EditMode = "ai"
 	primaryIndex := req.PrimaryCamera - 1
 	if primaryIndex < 0 || primaryIndex >= len(req.CameraPaths) {
 		primaryIndex = 0
 	}
 
 	analyses := make([]multicamAnalysis, 0, len(req.CameraPaths))
-	for _, path := range req.CameraPaths {
+	analysisTimingWarnings := []string{}
+	expectedStartByTrack := map[int]float64{}
+	for index, path := range req.CameraPaths {
 		originalPath := strings.TrimSpace(path)
 		if originalPath == "" {
 			continue
 		}
 		if err := validateExistingFile(originalPath, "cameraPath"); err != nil {
-			return "", "", 0, nil, 0, err
+			return multicamRenderResult{}, err
 		}
-		metrics, ok := measuredMetricsForPath(originalPath, req.MeasuredCameras)
-		if !ok {
-			var err error
-			metrics, err = a.analyzeSync(originalPath, req.MasterAudioPath, req.AnalyzeSeconds, req.MaxLagSeconds)
-			if err != nil {
-				return "", "", 0, nil, 0, fmt.Errorf("%s: %w", originalPath, err)
-			}
+		part := partInfoForPath(originalPath, parts, index)
+		metrics, _, err := a.analyzeMulticamPartMetrics(originalPath, req.MasterAudioPath, part, req.MeasuredCameras, expectedStartByTrack, req.AnalyzeSeconds, req.MaxLagSeconds)
+		if err != nil {
+			return multicamRenderResult{}, fmt.Errorf("%s: %w", originalPath, err)
+		}
+		if strings.TrimSpace(metrics.ValidationWarning) != "" {
+			analysisTimingWarnings = append(analysisTimingWarnings, fmt.Sprintf("%s: %s", originalPath, metrics.ValidationWarning))
 		}
 		renderPath, cleanupRenderPath, err := stageInputPathForWindowsInDir(originalPath, stagingRoot)
 		if err != nil {
-			return "", "", 0, nil, 0, err
+			return multicamRenderResult{}, err
 		}
 		envelope, err := a.extractEnvelope(renderPath, metrics.VideoDuration)
 		if err != nil {
 			cleanupRenderPath()
-			return "", "", 0, nil, 0, fmt.Errorf("%s: %w", originalPath, err)
+			return multicamRenderResult{}, fmt.Errorf("%s: %w", originalPath, err)
 		}
 		meta, err := a.probeVideoStream(renderPath)
 		if err != nil {
@@ -1820,58 +2033,101 @@ func (a *App) renderMulticam(req multicamRenderRequest, send func(progressEvent)
 			meta.Duration = metrics.VideoDuration
 		}
 		analyses = append(analyses, multicamAnalysis{
-			Path:     renderPath,
-			Metrics:  metrics,
-			Envelope: envelope,
-			Meta:     meta,
+			Path:       renderPath,
+			Source:     originalPath,
+			TrackSlot:  part.TrackSlot,
+			PartIndex:  part.PartIndex,
+			SourceType: part.SourceType,
+			Role:       part.Role,
+			Metrics:    metrics,
+			Envelope:   envelope,
+			Meta:       meta,
 		})
 		defer cleanupRenderPath()
 	}
 	if len(analyses) == 0 {
-		return "", "", 0, nil, 0, errors.New("no valid cameras to render")
+		return multicamRenderResult{}, errors.New("no valid cameras to render")
 	}
 
 	masterDuration, err := a.probeDuration(stagedMasterAudioPath)
 	if err != nil {
-		return "", "", 0, nil, 0, err
+		return multicamRenderResult{}, err
 	}
 	totalSeconds := masterDuration
 	if totalSeconds <= 0 {
-		return "", "", 0, nil, 0, errors.New("master audio has invalid duration")
+		return multicamRenderResult{}, errors.New("master audio has invalid duration")
 	}
-	if req.PreviewSeconds > 0 && req.PreviewSeconds < totalSeconds {
-		totalSeconds = req.PreviewSeconds
+	previewWindowStart, previewWindowEnd, previewBoundary, previewWarnings := resolveMulticamPreviewWindow(req, analyses, masterDuration)
+	if previewWindowEnd <= previewWindowStart {
+		previewWindowStart = 0
+		previewWindowEnd = masterDuration
 	}
+	totalSeconds = previewWindowEnd
 
 	editMode := strings.TrimSpace(strings.ToLower(req.EditMode))
 	shots := []shotSegment(nil)
+	speakerTimingWarnings := []string{}
+	assemblyResult := assemblyTranscriptResult{}
 	if editMode == "ai" || editMode == "smart-ai" {
-		if strings.TrimSpace(req.AssemblyAIKey) == "" {
-			return "", "", 0, nil, 0, errors.New("для умного AI multicam нужен ключ AssemblyAI")
+		cacheConfig := defaultAssemblyTranscriptCacheConfig()
+		cache, cachePath, cacheOK, _ := loadAssemblyTranscriptCache(req.MasterAudioPath, cacheConfig)
+		if cacheOK {
+			if send != nil {
+				send(progressEvent{Message: "AssemblyAI: cached transcript found"})
+				send(progressEvent{Message: "AssemblyAI: reused cached transcript"})
+			}
+			assemblyResult = assemblyTranscriptResult{
+				Utterances:    cache.Utterances,
+				AudioDuration: cache.AudioDuration,
+				CachePath:     cachePath,
+				CacheUsed:     true,
+			}
+			shots, speakerTimingWarnings = buildSpeakerShotPlanWithDiagnostics(analyses, assemblyResult.Utterances, totalSeconds, primaryIndex, minShot)
+		} else {
+			if strings.TrimSpace(req.AssemblyAIKey) == "" {
+				return multicamRenderResult{}, errors.New("для умного AI multicam нужен ключ AssemblyAI")
+			}
+			if send != nil {
+				send(progressEvent{Message: "AI: diarization и speaker-based shot plan..."})
+			}
+			assemblyResult, err = a.transcribeWithAssemblyAI(context.Background(), req.MasterAudioPath, req.AssemblyAIKey, send)
+			if err != nil {
+				return multicamRenderResult{}, err
+			}
+			shots, speakerTimingWarnings = buildSpeakerShotPlanWithDiagnostics(analyses, assemblyResult.Utterances, totalSeconds, primaryIndex, minShot)
 		}
-		if send != nil {
-			send(progressEvent{Message: "AI: diarization и speaker-based shot plan..."})
-		}
-		utterances, err := a.transcribeWithAssemblyAI(context.Background(), req.MasterAudioPath, req.AssemblyAIKey, send)
-		if err != nil {
-			return "", "", 0, nil, 0, err
-		}
-		shots = buildSpeakerShotPlan(analyses, utterances, totalSeconds, primaryIndex, minShot)
 	}
 	if len(shots) == 0 {
 		shots = buildShotPlan(analyses, totalSeconds, shotWindow, minShot, primaryIndex)
 	}
 	if len(shots) == 0 {
-		return "", "", 0, nil, 0, errors.New("failed to build shot plan")
+		return multicamRenderResult{}, errors.New("failed to build shot plan")
 	}
-	shots, timelineTrimStart, adjustedTotalSeconds := normalizeRenderableShots(analyses, shots, totalSeconds, primaryIndex)
+	if previewWindowStart > 0 || previewWindowEnd < masterDuration-0.001 {
+		shots = trimShotSegmentsToMasterWindow(shots, previewWindowStart, previewWindowEnd)
+		if len(shots) == 0 {
+			return multicamRenderResult{}, errors.New("no multicam segments in requested preview window")
+		}
+	}
+	shots, _, adjustedTotalSeconds := normalizeRenderableShots(analyses, shots, totalSeconds, primaryIndex)
 	if len(shots) == 0 {
-		return "", "", 0, nil, 0, errors.New("no renderable multicam segments after availability normalization")
+		return multicamRenderResult{}, errors.New("no renderable multicam segments after availability normalization")
 	}
 	totalSeconds = adjustedTotalSeconds
+	compiledShots, compiledSegments, outputDuration, audioTrimStart, audioTrimEnd, timingWarnings := compileMulticamTiming(shots, analyses)
+	timingWarnings = append(analysisTimingWarnings, timingWarnings...)
+	timingWarnings = append(previewWarnings, timingWarnings...)
+	timingWarnings = append(timingWarnings, multicamPartChainWarnings(analyses)...)
+	timingWarnings = append(timingWarnings, assemblyResult.CacheWarnings...)
+	timingWarnings = append(timingWarnings, speakerTimingWarnings...)
+	if len(compiledSegments) == 0 {
+		return multicamRenderResult{}, errors.New("no renderable multicam segments")
+	}
+	shots = compiledShots
+	totalSeconds = outputDuration
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-		return "", "", 0, nil, 0, err
+		return multicamRenderResult{}, err
 	}
 
 	referenceMeta := analyses[primaryIndex].Meta
@@ -1886,43 +2142,191 @@ func (a *App) renderMulticam(req multicamRenderRequest, send func(progressEvent)
 	}
 	fpsValue := trimFloat(referenceMeta.FPS, 3)
 
-	filterParts := make([]string, 0, len(shots)+2)
-	concatInputs := make([]string, 0, len(shots))
-	for i, shot := range shots {
-		camera := analyses[shot.CameraIndex]
-		sourceStart := shot.Start - camera.Metrics.DelaySeconds
-		sourceEnd := shot.End - camera.Metrics.DelaySeconds
-		if sourceStart < 0 || sourceEnd <= sourceStart {
+	filterScriptPath, cleanupFilterScript, err := newMulticamFilterScriptPath(stagedOutputPath)
+	if err != nil {
+		return multicamRenderResult{}, err
+	}
+	defer cleanupFilterScript()
+	assembly, err := buildMulticamFFmpegAssembly(analyses, compiledSegments, stagedMasterAudioPath, stagedOutputPath, filterScriptPath, referenceMeta, fpsValue, backend, crf, preset)
+	if err != nil {
+		return multicamRenderResult{}, err
+	}
+	if err := os.WriteFile(filterScriptPath, []byte(assembly.FilterGraph), 0600); err != nil {
+		return multicamRenderResult{}, err
+	}
+
+	ffmpegArgs := assembly.Args
+	args := append([]string{}, backend.PrefixArgs...)
+	args = append(args, ffmpegArgs...)
+	renderSegments := make([]multicamRenderSegmentSummary, 0, len(assembly.UsedSegments))
+	for _, segment := range assembly.UsedSegments {
+		renderSegments = append(renderSegments, segment.Summary)
+	}
+	result := multicamRenderResult{
+		OutputPath:          outputPath,
+		Command:             shellJoin(append([]string{backend.Executable}, args...)),
+		Shots:               shots,
+		RenderSegments:      renderSegments,
+		TotalSeconds:        totalSeconds,
+		AudioTrimStart:      audioTrimStart,
+		AudioTrimEnd:        audioTrimEnd,
+		PreviewMode:         strings.TrimSpace(strings.ToLower(req.PreviewMode)),
+		PreviewWindowStart:  previewWindowStart,
+		PreviewWindowEnd:    previewWindowEnd,
+		PreviewBoundary:     previewBoundary,
+		TimingWarnings:      timingWarnings,
+		AssemblyAICachePath: assemblyResult.CachePath,
+		AssemblyAICacheUsed: assemblyResult.CacheUsed,
+		RenderTimingMode:    "filter-trim-precomputed-segments",
+		RenderAssemblyMode:  "single-source-inputs-filter-script",
+		UniqueVideoInputs:   assembly.UniqueVideoInputs,
+		RenderSegmentCount:  len(assembly.UsedSegments),
+		FilterGraph:         assembly.FilterGraph,
+		RenderStatus:        "running",
+	}
+	planPath, err := writeMulticamRenderPlan(result)
+	if err != nil {
+		result.TimingWarnings = append(result.TimingWarnings, fmt.Sprintf("failed to write plan json: %v", err))
+	} else {
+		result.PlanPath = planPath
+	}
+	start := time.Now()
+	if send != nil {
+		send(progressEvent{Message: "ffmpeg: starting multicam render..."})
+	}
+	if err := a.runFFmpegCommand(backend.Executable, args, totalSeconds, send); err != nil {
+		result.Elapsed = time.Since(start)
+		result.RenderStatus = "failed"
+		result.RenderError = err.Error()
+		cleanupFailedMulticamOutput(outputPath)
+		_, _ = writeMulticamRenderPlan(result)
+		return result, err
+	}
+	if err := finalizeOutput(); err != nil {
+		result.Elapsed = time.Since(start)
+		result.RenderStatus = "failed"
+		result.RenderError = err.Error()
+		cleanupFailedMulticamOutput(outputPath)
+		_, _ = writeMulticamRenderPlan(result)
+		return result, err
+	}
+	result.Elapsed = time.Since(start)
+	result.RenderStatus = "completed"
+	result.RenderError = ""
+	_, _ = writeMulticamRenderPlan(result)
+	cleanupDirectoryIfEmpty(filepath.Join(filepath.Dir(outputPath), "aligned"))
+	return result, nil
+}
+
+func buildMulticamVideoTransform(camera multicamAnalysis, referenceMeta videoStreamMeta, fpsValue string) string {
+	if camera.SourceType == "horizontal-dual" && (camera.Role == "left-close" || camera.Role == "right-close") {
+		if filter := buildHorizontalDualCloseFilter(camera.Meta, referenceMeta, camera.Role, fpsValue); filter != "" {
+			return filter
+		}
+	}
+	return fmt.Sprintf(
+		"scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%s",
+		referenceMeta.Width,
+		referenceMeta.Height,
+		referenceMeta.Width,
+		referenceMeta.Height,
+		fpsValue,
+	)
+}
+
+func buildMulticamFFmpegAssembly(analyses []multicamAnalysis, compiledSegments []compiledMulticamSegment, masterAudioPath, outputPath, filterScriptPath string, referenceMeta videoStreamMeta, fpsValue string, backend executionPlan, crf int, preset string) (multicamFFmpegAssembly, error) {
+	usedSegments := make([]compiledMulticamSegment, 0, len(compiledSegments))
+	videoInputs := []int{}
+	videoInputByPath := map[string]int{}
+	usageByInput := map[int]int{}
+	for _, segment := range compiledSegments {
+		if segment.CameraIndex < 0 || segment.CameraIndex >= len(analyses) {
 			continue
 		}
+		summary := segment.Summary
+		if summary.SourceStart < 0 || summary.SourceEnd <= summary.SourceStart || summary.MasterEnd <= summary.MasterStart {
+			continue
+		}
+		camera := analyses[segment.CameraIndex]
+		key := comparablePath(camera.Path)
+		inputIndex, ok := videoInputByPath[key]
+		if !ok {
+			inputIndex = len(videoInputs)
+			videoInputByPath[key] = inputIndex
+			videoInputs = append(videoInputs, segment.CameraIndex)
+		}
+		usageByInput[inputIndex]++
+		usedSegments = append(usedSegments, segment)
+	}
+	if len(usedSegments) == 0 {
+		return multicamFFmpegAssembly{}, errors.New("no renderable multicam segments")
+	}
 
-		label := fmt.Sprintf("v%d", i)
-		scalePart := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%s", referenceMeta.Width, referenceMeta.Height, referenceMeta.Width, referenceMeta.Height, fpsValue)
-		segmentFilter := fmt.Sprintf("[%d:v]trim=start=%s:end=%s,%s,setpts=PTS-STARTPTS[%s]",
-			shot.CameraIndex,
-			trimFloat(sourceStart, 6),
-			trimFloat(sourceEnd, 6),
+	ffmpegArgs := []string{"-y", "-nostdin"}
+	for _, cameraIndex := range videoInputs {
+		ffmpegArgs = append(ffmpegArgs, "-i", analyses[cameraIndex].Path)
+	}
+	audioInputIndex := len(videoInputs)
+	ffmpegArgs = append(ffmpegArgs, "-i", masterAudioPath)
+
+	filterParts := make([]string, 0, len(videoInputs)+len(usedSegments)*2+2)
+	videoSourceLabels := map[int][]string{}
+	for inputIndex := range videoInputs {
+		count := usageByInput[inputIndex]
+		if count == 1 {
+			videoSourceLabels[inputIndex] = []string{fmt.Sprintf("[%d:v]", inputIndex)}
+			continue
+		}
+		labels := make([]string, 0, count)
+		for branch := 0; branch < count; branch++ {
+			labels = append(labels, fmt.Sprintf("[vsrc%d_%d]", inputIndex, branch))
+		}
+		filterParts = append(filterParts, fmt.Sprintf("[%d:v]split=%d%s", inputIndex, count, strings.Join(labels, "")))
+		videoSourceLabels[inputIndex] = labels
+	}
+
+	audioSourceLabels := make([]string, len(usedSegments))
+	if len(usedSegments) == 1 {
+		audioSourceLabels[0] = fmt.Sprintf("[%d:a]", audioInputIndex)
+	} else {
+		for index := range usedSegments {
+			audioSourceLabels[index] = fmt.Sprintf("[asrc%d]", index)
+		}
+		filterParts = append(filterParts, fmt.Sprintf("[%d:a]asplit=%d%s", audioInputIndex, len(usedSegments), strings.Join(audioSourceLabels, "")))
+	}
+
+	nextVideoBranch := map[int]int{}
+	concatInputs := make([]string, 0, len(usedSegments))
+	for segmentIndex, segment := range usedSegments {
+		camera := analyses[segment.CameraIndex]
+		inputIndex := videoInputByPath[comparablePath(camera.Path)]
+		branch := nextVideoBranch[inputIndex]
+		nextVideoBranch[inputIndex] = branch + 1
+		sourceLabel := videoSourceLabels[inputIndex][branch]
+		videoLabel := fmt.Sprintf("v%d", segmentIndex)
+		audioLabel := fmt.Sprintf("a%d", segmentIndex)
+		scalePart := buildMulticamVideoTransform(camera, referenceMeta, fpsValue)
+		filterParts = append(filterParts, fmt.Sprintf(
+			"%strim=start=%s:end=%s,%s,setpts=PTS-STARTPTS[%s]",
+			sourceLabel,
+			trimFloat(segment.Summary.SourceStart, 6),
+			trimFloat(segment.Summary.SourceEnd, 6),
 			scalePart,
-			label,
-		)
-		filterParts = append(filterParts, segmentFilter)
-		concatInputs = append(concatInputs, fmt.Sprintf("[%s]", label))
+			videoLabel,
+		))
+		filterParts = append(filterParts, fmt.Sprintf(
+			"%satrim=start=%s:end=%s,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[%s]",
+			audioSourceLabels[segmentIndex],
+			trimFloat(segment.Summary.MasterStart, 6),
+			trimFloat(segment.Summary.MasterEnd, 6),
+			audioLabel,
+		))
+		concatInputs = append(concatInputs, fmt.Sprintf("[%s][%s]", videoLabel, audioLabel))
 	}
-	if len(concatInputs) == 0 {
-		return "", "", 0, nil, 0, errors.New("no renderable multicam segments")
-	}
+	filterParts = append(filterParts, fmt.Sprintf("%sconcat=n=%d:v=1:a=1[vout][aout]", strings.Join(concatInputs, ""), len(concatInputs)))
 
-	filterParts = append(filterParts, fmt.Sprintf("%sconcat=n=%d:v=1:a=0[vout]", strings.Join(concatInputs, ""), len(concatInputs)))
-	audioIndex := len(analyses)
-	filterParts = append(filterParts, fmt.Sprintf("[%d:a]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[aout]", audioIndex, trimFloat(timelineTrimStart, 6), trimFloat(timelineTrimStart+totalSeconds, 6)))
-
-	ffmpegArgs := []string{"-y"}
-	for _, camera := range analyses {
-		ffmpegArgs = append(ffmpegArgs, "-i", camera.Path)
-	}
-	ffmpegArgs = append(ffmpegArgs, "-i", stagedMasterAudioPath)
 	ffmpegArgs = append(ffmpegArgs,
-		"-filter_complex", strings.Join(filterParts, ";"),
+		"-filter_complex_script", filterScriptPath,
 		"-map", "[vout]",
 		"-map", "[aout]",
 		"-pix_fmt", "yuv420p",
@@ -1931,22 +2335,65 @@ func (a *App) renderMulticam(req multicamRenderRequest, send func(progressEvent)
 		"-movflags", "+faststart",
 	)
 	ffmpegArgs = append(ffmpegArgs, videoEncodeArgsForMode(backend.Mode, crf, preset)...)
-	ffmpegArgs = append(ffmpegArgs, "-progress", "pipe:1", "-nostats", stagedOutputPath)
-	args := append([]string{}, backend.PrefixArgs...)
-	args = append(args, ffmpegArgs...)
-	start := time.Now()
-	if send != nil {
-		send(progressEvent{Message: "ffmpeg: starting multicam render..."})
-	}
-	if err := a.runFFmpegCommand(backend.Executable, args, totalSeconds, send); err != nil {
-		return "", "", 0, nil, 0, err
-	}
-	if err := finalizeOutput(); err != nil {
-		return "", "", 0, nil, 0, err
-	}
-	cleanupDirectoryIfEmpty(filepath.Join(filepath.Dir(outputPath), "aligned"))
+	ffmpegArgs = append(ffmpegArgs, "-progress", "pipe:1", "-nostats", outputPath)
 
-	return outputPath, shellJoin(append([]string{backend.Executable}, args...)), time.Since(start), shots, totalSeconds, nil
+	return multicamFFmpegAssembly{
+		Args:              ffmpegArgs,
+		FilterGraph:       strings.Join(filterParts, ";"),
+		UsedSegments:      usedSegments,
+		UniqueVideoInputs: len(videoInputs),
+	}, nil
+}
+
+func newMulticamFilterScriptPath(stagedOutputPath string) (string, func(), error) {
+	file, err := os.CreateTemp(filepath.Dir(stagedOutputPath), ".autosync-filter-*.txt")
+	if err != nil {
+		return "", nil, err
+	}
+	path := file.Name()
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	return path, func() { _ = os.Remove(path) }, nil
+}
+
+func buildHorizontalDualCloseFilter(sourceMeta, referenceMeta videoStreamMeta, role, fpsValue string) string {
+	sourceWidth := sourceMeta.Width
+	sourceHeight := sourceMeta.Height
+	targetWidth := referenceMeta.Width
+	targetHeight := referenceMeta.Height
+	if sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0 {
+		return ""
+	}
+	cropHeight := sourceHeight
+	cropWidth := int(math.Round(float64(cropHeight) * float64(targetWidth) / float64(targetHeight)))
+	if cropWidth <= 0 || cropWidth > sourceWidth {
+		cropWidth = sourceWidth
+	}
+
+	// Keep the speaker's back closer to the outer frame edge and move face room toward center.
+	centerInset := int(math.Round(float64(sourceWidth) * 0.18))
+	x := centerInset
+	if role == "right-close" {
+		x = sourceWidth - cropWidth - centerInset
+	}
+	if x < 0 {
+		x = 0
+	}
+	if maxX := sourceWidth - cropWidth; x > maxX {
+		x = maxX
+	}
+
+	return fmt.Sprintf(
+		"crop=%d:%d:%d:0,scale=%d:%d:flags=lanczos,setsar=1,fps=%s",
+		cropWidth,
+		cropHeight,
+		x,
+		targetWidth,
+		targetHeight,
+		fpsValue,
+	)
 }
 
 func (a *App) extractEnvelope(path string, duration float64) ([]float64, error) {
@@ -2179,6 +2626,10 @@ func normalizeRenderableShots(cameras []multicamAnalysis, shots []shotSegment, t
 	}
 
 	trimStart := math.Max(0, filled[0].Start)
+	for i := range filled {
+		filled[i].MasterStart = filled[i].Start
+		filled[i].MasterEnd = filled[i].End
+	}
 	if trimStart > 0 {
 		for i := range filled {
 			filled[i].Start -= trimStart
@@ -2193,62 +2644,16 @@ func normalizeRenderableShots(cameras []multicamAnalysis, shots []shotSegment, t
 }
 
 func buildSpeakerShotPlan(cameras []multicamAnalysis, utterances []AssemblyUtterance, totalSeconds float64, primaryIndex int, minShot float64) []shotSegment {
+	shots, _ := buildSpeakerShotPlanWithDiagnostics(cameras, utterances, totalSeconds, primaryIndex, minShot)
+	return shots
+}
+
+func buildSpeakerShotPlanWithDiagnostics(cameras []multicamAnalysis, utterances []AssemblyUtterance, totalSeconds float64, primaryIndex int, minShot float64) ([]shotSegment, []string) {
 	cameraCount := len(cameras)
 	if totalSeconds <= 0 || cameraCount <= 0 {
-		return nil
+		return nil, nil
 	}
-	type speakerStats struct {
-		duration float64
-	}
-	stats := map[string]speakerStats{}
-	for _, utterance := range utterances {
-		speaker := strings.TrimSpace(utterance.Speaker)
-		if speaker == "" {
-			continue
-		}
-		duration := math.Max(0, float64(utterance.End-utterance.Start)/1000.0)
-		entry := stats[speaker]
-		entry.duration += duration
-		stats[speaker] = entry
-	}
-	primarySpeaker := ""
-	primaryDuration := -1.0
-	for speaker, entry := range stats {
-		if entry.duration > primaryDuration {
-			primarySpeaker = speaker
-			primaryDuration = entry.duration
-		}
-	}
-	utteranceThreshold := math.Max(minShot, 2.0)
-	speakerMap := map[string]int{}
-	nextFallbackCamera := 0
-	mapSpeaker := func(speaker string, start, end float64) int {
-		speaker = strings.TrimSpace(speaker)
-		if speaker == "" || speaker == primarySpeaker {
-			return selectBestTimelineCamera(cameras, start, end, primaryIndex, -1)
-		}
-		duration := end - start
-		if duration < utteranceThreshold {
-			return selectBestTimelineCamera(cameras, start, end, primaryIndex, -1)
-		}
-		if mapped, ok := speakerMap[speaker]; ok && mapped >= 0 && mapped < cameraCount {
-			return selectBestTimelineCamera(cameras, start, end, mapped, -1)
-		}
-
-		best := selectBestTimelineCamera(cameras, start, end, -1, primaryIndex)
-		if best == primaryIndex {
-			for attempts := 0; attempts < cameraCount; attempts++ {
-				candidate := nextFallbackCamera % cameraCount
-				nextFallbackCamera++
-				if candidate != primaryIndex {
-					best = candidate
-					break
-				}
-			}
-		}
-		speakerMap[speaker] = best
-		return best
-	}
+	speakerTrackMap, diagnostics := buildSpeakerTrackMap(cameras, utterances, primaryIndex, minShot)
 
 	segments := make([]shotSegment, 0, len(utterances)+2)
 	cursor := 0.0
@@ -2262,8 +2667,12 @@ func buildSpeakerShotPlan(cameras []multicamAnalysis, utterances []AssemblyUtter
 			gapCamera := selectBestTimelineCamera(cameras, cursor, start, primaryIndex, -1)
 			segments = append(segments, shotSegment{CameraIndex: gapCamera, Start: cursor, End: start})
 		}
-		cam := mapSpeaker(utterance.Speaker, start, end)
-		segments = append(segments, shotSegment{CameraIndex: cam, Start: start, End: end})
+		if slot, ok := speakerTrackMap[strings.TrimSpace(utterance.Speaker)]; ok {
+			segments = append(segments, segmentsForMappedTrack(cameras, slot, start, end, primaryIndex)...)
+		} else {
+			cam := selectBestTimelineCamera(cameras, start, end, primaryIndex, -1)
+			segments = append(segments, shotSegment{CameraIndex: cam, Start: start, End: end})
+		}
 		cursor = end
 	}
 	if cursor < totalSeconds {
@@ -2279,7 +2688,162 @@ func buildSpeakerShotPlan(cameras []multicamAnalysis, utterances []AssemblyUtter
 		}
 		merged = append(merged, segment)
 	}
-	return diversifyPrimaryShots(cameras, smoothShotPlan(merged, minShot, primaryIndex), primaryIndex, minShot)
+	return diversifyPrimaryShots(cameras, smoothShotPlan(merged, minShot, primaryIndex), primaryIndex, minShot), diagnostics
+}
+
+func buildSpeakerTrackMap(cameras []multicamAnalysis, utterances []AssemblyUtterance, primaryIndex int, minShot float64) (map[string]int, []string) {
+	slots := baseSpeakerTrackSlots(cameras, primaryIndex)
+	if len(slots) == 0 {
+		return nil, nil
+	}
+	durationBySpeaker := map[string]float64{}
+	for _, utterance := range utterances {
+		speaker := strings.TrimSpace(utterance.Speaker)
+		if speaker == "" {
+			continue
+		}
+		durationBySpeaker[speaker] += math.Max(0, float64(utterance.End-utterance.Start)/1000.0)
+	}
+	speakers := make([]string, 0, len(durationBySpeaker))
+	for speaker := range durationBySpeaker {
+		speakers = append(speakers, speaker)
+	}
+	sort.Slice(speakers, func(i, j int) bool {
+		if math.Abs(durationBySpeaker[speakers[i]]-durationBySpeaker[speakers[j]]) > 0.001 {
+			return durationBySpeaker[speakers[i]] > durationBySpeaker[speakers[j]]
+		}
+		return speakers[i] < speakers[j]
+	})
+	if len(speakers) == 0 {
+		return nil, nil
+	}
+	if len(speakers) > 2 {
+		speakers = speakers[:2]
+	}
+	mapping := map[string]int{speakers[0]: slots[0]}
+	if len(speakers) == 1 || len(slots) == 1 {
+		return mapping, []string{fmt.Sprintf("Smart AI speaker mapping: %s -> Cam %d", speakers[0], slots[0])}
+	}
+
+	minEvidenceDuration := math.Max(minShot, 2.0)
+	score := func(speaker string, slot int) float64 {
+		var sum float64
+		for _, utterance := range utterances {
+			if strings.TrimSpace(utterance.Speaker) != speaker {
+				continue
+			}
+			start := float64(utterance.Start) / 1000.0
+			end := float64(utterance.End) / 1000.0
+			duration := end - start
+			if duration < minEvidenceDuration {
+				continue
+			}
+			cameraIndex := selectCameraForTrack(cameras, slot, start, end)
+			if cameraIndex < 0 {
+				continue
+			}
+			activity := scoreCameraActivity(cameras[cameraIndex], start, end)
+			if activity <= -math.MaxFloat64/2 {
+				continue
+			}
+			sum += activity * duration
+		}
+		return sum
+	}
+	direct := score(speakers[0], slots[0]) + score(speakers[1], slots[1])
+	swapped := score(speakers[0], slots[1]) + score(speakers[1], slots[0])
+	if swapped > direct+0.001 {
+		mapping[speakers[0]] = slots[1]
+		mapping[speakers[1]] = slots[0]
+	} else {
+		mapping[speakers[1]] = slots[1]
+	}
+	return mapping, []string{fmt.Sprintf(
+		"Smart AI speaker mapping: %s -> Cam %d, %s -> Cam %d (aggregate activity %.3f vs %.3f)",
+		speakers[0], mapping[speakers[0]], speakers[1], mapping[speakers[1]], direct, swapped,
+	)}
+}
+
+func baseSpeakerTrackSlots(cameras []multicamAnalysis, primaryIndex int) []int {
+	primarySlot := 1
+	if primaryIndex >= 0 && primaryIndex < len(cameras) && cameras[primaryIndex].TrackSlot > 0 {
+		primarySlot = cameras[primaryIndex].TrackSlot
+	}
+	found := map[int]bool{}
+	for _, camera := range cameras {
+		if camera.TrackSlot <= 0 || camera.TrackSlot > 2 || normalizeMulticamSourceType(camera.SourceType, camera.TrackSlot) != "standard" {
+			continue
+		}
+		found[camera.TrackSlot] = true
+	}
+	slots := []int{}
+	if found[primarySlot] {
+		slots = append(slots, primarySlot)
+		delete(found, primarySlot)
+	}
+	for slot := 1; slot <= 2; slot++ {
+		if found[slot] {
+			slots = append(slots, slot)
+		}
+	}
+	return slots
+}
+
+func selectCameraForTrack(cameras []multicamAnalysis, trackSlot int, start, end float64) int {
+	bestIndex := -1
+	bestCoverage := 0.0
+	for index, camera := range cameras {
+		if camera.TrackSlot != trackSlot {
+			continue
+		}
+		coverage := cameraCoverage(camera, start, end)
+		if coverage > bestCoverage+0.001 {
+			bestIndex = index
+			bestCoverage = coverage
+		}
+	}
+	if bestCoverage >= 0.85 {
+		return bestIndex
+	}
+	return -1
+}
+
+func segmentsForMappedTrack(cameras []multicamAnalysis, trackSlot int, start, end float64, fallbackIndex int) []shotSegment {
+	segments := []shotSegment{}
+	cursor := start
+	for cursor < end-0.001 {
+		bestIndex := -1
+		bestEnd := cursor
+		nextTrackStart := end
+		for index, camera := range cameras {
+			if camera.TrackSlot != trackSlot {
+				continue
+			}
+			coverageStart := camera.Metrics.DelaySeconds
+			coverageEnd := camera.Metrics.DelaySeconds + camera.Meta.Duration
+			if coverageStart > cursor+0.001 && coverageStart < nextTrackStart {
+				nextTrackStart = coverageStart
+			}
+			if coverageStart <= cursor+0.001 && coverageEnd > cursor+0.001 && coverageEnd > bestEnd {
+				bestIndex = index
+				bestEnd = coverageEnd
+			}
+		}
+		if bestIndex >= 0 {
+			segmentEnd := math.Min(end, bestEnd)
+			segments = append(segments, shotSegment{CameraIndex: bestIndex, Start: cursor, End: segmentEnd})
+			cursor = segmentEnd
+			continue
+		}
+		gapEnd := math.Min(end, nextTrackStart)
+		if gapEnd <= cursor+0.001 {
+			gapEnd = end
+		}
+		alternate := selectBestTimelineCamera(cameras, cursor, gapEnd, fallbackIndex, -1)
+		segments = append(segments, shotSegment{CameraIndex: alternate, Start: cursor, End: gapEnd})
+		cursor = gapEnd
+	}
+	return segments
 }
 
 func selectBestTimelineCamera(cameras []multicamAnalysis, start, end float64, preferredIndex, avoidIndex int) int {
@@ -2329,17 +2893,21 @@ func selectBestTimelineCamera(cameras []multicamAnalysis, start, end float64, pr
 }
 
 func diversifyPrimaryShots(cameras []multicamAnalysis, segments []shotSegment, primaryIndex int, minShot float64) []shotSegment {
-	if len(cameras) < 3 || len(segments) == 0 {
+	if distinctMulticamTrackCount(cameras) < 3 || len(segments) == 0 {
 		return segments
 	}
 
 	minCutaway := math.Max(minShot, 3.0)
 	longSegmentThreshold := math.Max(minShot*3, 14.0)
 	diversified := make([]shotSegment, 0, len(segments)+len(segments)/2)
+	primaryTrackSlot := 0
+	if primaryIndex >= 0 && primaryIndex < len(cameras) {
+		primaryTrackSlot = cameras[primaryIndex].TrackSlot
+	}
 
 	for i, segment := range segments {
 		duration := segment.End - segment.Start
-		if segment.CameraIndex != primaryIndex || duration < longSegmentThreshold {
+		if segment.CameraIndex < 0 || segment.CameraIndex >= len(cameras) || cameras[segment.CameraIndex].TrackSlot != primaryTrackSlot || duration < longSegmentThreshold {
 			diversified = append(diversified, segment)
 			continue
 		}
@@ -2348,7 +2916,7 @@ func diversifyPrimaryShots(cameras []multicamAnalysis, segments []shotSegment, p
 		if len(diversified) > 0 {
 			avoidIndex = diversified[len(diversified)-1].CameraIndex
 		}
-		if i+1 < len(segments) && segments[i+1].CameraIndex != primaryIndex {
+		if i+1 < len(segments) && (segments[i+1].CameraIndex < 0 || segments[i+1].CameraIndex >= len(cameras) || cameras[segments[i+1].CameraIndex].TrackSlot != primaryTrackSlot) {
 			avoidIndex = segments[i+1].CameraIndex
 		}
 
@@ -2360,22 +2928,34 @@ func diversifyPrimaryShots(cameras []multicamAnalysis, segments []shotSegment, p
 
 		cutawayStart := segment.Start + (duration-cutawayDuration)/2.0
 		cutawayEnd := cutawayStart + cutawayDuration
-		alternateIndex := selectBestTimelineCamera(cameras, cutawayStart, cutawayEnd, primaryIndex, avoidIndex)
-		if alternateIndex == primaryIndex {
+		alternateIndex := selectBestTimelineCamera(cameras, cutawayStart, cutawayEnd, segment.CameraIndex, avoidIndex)
+		if alternateIndex == segment.CameraIndex {
 			diversified = append(diversified, segment)
 			continue
 		}
 
 		if cutawayStart-segment.Start >= minShot {
-			diversified = append(diversified, shotSegment{CameraIndex: primaryIndex, Start: segment.Start, End: cutawayStart})
+			diversified = append(diversified, shotSegment{CameraIndex: segment.CameraIndex, Start: segment.Start, End: cutawayStart})
 		}
 		diversified = append(diversified, shotSegment{CameraIndex: alternateIndex, Start: cutawayStart, End: cutawayEnd})
 		if segment.End-cutawayEnd >= minShot {
-			diversified = append(diversified, shotSegment{CameraIndex: primaryIndex, Start: cutawayEnd, End: segment.End})
+			diversified = append(diversified, shotSegment{CameraIndex: segment.CameraIndex, Start: cutawayEnd, End: segment.End})
 		}
 	}
 
 	return smoothShotPlan(diversified, minShot, primaryIndex)
+}
+
+func distinctMulticamTrackCount(cameras []multicamAnalysis) int {
+	slots := map[int]bool{}
+	for index, camera := range cameras {
+		slot := camera.TrackSlot
+		if slot <= 0 {
+			slot = index + 1
+		}
+		slots[slot] = true
+	}
+	return len(slots)
 }
 
 func (a *App) renderSyncedFile(req syncRenderRequest, send func(progressEvent)) (string, string, time.Duration, error) {
@@ -2468,20 +3048,138 @@ func (a *App) renderSyncedFile(req syncRenderRequest, send func(progressEvent)) 
 	return outputPath, shellJoin(append([]string{backend.Executable}, args...)), time.Since(start), nil
 }
 
-func (a *App) transcribeWithAssemblyAI(ctx context.Context, audioPath, apiKey string, send func(progressEvent)) ([]AssemblyUtterance, error) {
+func defaultAssemblyTranscriptCacheConfig() assemblyTranscriptCacheConfig {
+	return assemblyTranscriptCacheConfig{
+		SpeakerLabels:     true,
+		SpeechModels:      []string{"universal-3-pro", "universal-2"},
+		LanguageDetection: true,
+	}
+}
+
+func assemblyTranscriptCachePath(audioPath string) string {
+	dir := filepath.Dir(audioPath)
+	base := strings.TrimSuffix(filepath.Base(audioPath), filepath.Ext(audioPath))
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." {
+		base = "master_audio"
+	}
+	return filepath.Join(dir, base+"_assemblyai.json")
+}
+
+func sourceModifiedAtForCache(info os.FileInfo) string {
+	return info.ModTime().UTC().Format(time.RFC3339Nano)
+}
+
+func sameAssemblyConfig(a, b assemblyTranscriptCacheConfig) bool {
+	if a.SpeakerLabels != b.SpeakerLabels || a.LanguageDetection != b.LanguageDetection {
+		return false
+	}
+	if len(a.SpeechModels) != len(b.SpeechModels) {
+		return false
+	}
+	for i := range a.SpeechModels {
+		if strings.TrimSpace(a.SpeechModels[i]) != strings.TrimSpace(b.SpeechModels[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func loadAssemblyTranscriptCache(audioPath string, config assemblyTranscriptCacheConfig) (assemblyTranscriptCache, string, bool, string) {
+	cachePath := assemblyTranscriptCachePath(audioPath)
+	info, err := os.Stat(audioPath)
+	if err != nil {
+		return assemblyTranscriptCache{}, cachePath, false, fmt.Sprintf("audio stat failed: %v", err)
+	}
+	data, err := os.ReadFile(cachePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return assemblyTranscriptCache{}, cachePath, false, "cache missing"
+		}
+		return assemblyTranscriptCache{}, cachePath, false, fmt.Sprintf("cache unreadable: %v", err)
+	}
+	var cache assemblyTranscriptCache
+	if err := json.Unmarshal(data, &cache); err != nil {
+		return assemblyTranscriptCache{}, cachePath, false, fmt.Sprintf("cache invalid json: %v", err)
+	}
+	if cache.Version != 1 {
+		return assemblyTranscriptCache{}, cachePath, false, "cache version changed"
+	}
+	if comparablePath(cache.SourceAudioPath) != comparablePath(audioPath) {
+		return assemblyTranscriptCache{}, cachePath, false, "source path changed"
+	}
+	if cache.SourceSize != info.Size() {
+		return assemblyTranscriptCache{}, cachePath, false, "source size changed"
+	}
+	if strings.TrimSpace(cache.SourceModifiedAt) != sourceModifiedAtForCache(info) {
+		return assemblyTranscriptCache{}, cachePath, false, "source modified time changed"
+	}
+	if !sameAssemblyConfig(cache.AssemblyConfig, config) {
+		return assemblyTranscriptCache{}, cachePath, false, "AssemblyAI config changed"
+	}
+	if len(cache.Utterances) == 0 {
+		return assemblyTranscriptCache{}, cachePath, false, "cache has no utterances"
+	}
+	return cache, cachePath, true, ""
+}
+
+func saveAssemblyTranscriptCache(audioPath string, config assemblyTranscriptCacheConfig, audioDuration float64, utterances []AssemblyUtterance) (string, error) {
+	cachePath := assemblyTranscriptCachePath(audioPath)
+	info, err := os.Stat(audioPath)
+	if err != nil {
+		return cachePath, err
+	}
+	payload := assemblyTranscriptCache{
+		Version:          1,
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339Nano),
+		SourceAudioPath:  audioPath,
+		SourceSize:       info.Size(),
+		SourceModifiedAt: sourceModifiedAtForCache(info),
+		AssemblyConfig:   config,
+		AudioDuration:    audioDuration,
+		Utterances:       utterances,
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return cachePath, err
+	}
+	if err := os.WriteFile(cachePath, data, 0644); err != nil {
+		return cachePath, err
+	}
+	return cachePath, nil
+}
+
+func (a *App) transcribeWithAssemblyAI(ctx context.Context, audioPath, apiKey string, send func(progressEvent)) (assemblyTranscriptResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	config := defaultAssemblyTranscriptCacheConfig()
+	cache, cachePath, cacheOK, cacheReason := loadAssemblyTranscriptCache(audioPath, config)
+	if cacheOK {
+		if send != nil {
+			send(progressEvent{Message: "AssemblyAI: cached transcript found"})
+			send(progressEvent{Message: "AssemblyAI: reused cached transcript"})
+		}
+		return assemblyTranscriptResult{
+			Utterances:    cache.Utterances,
+			AudioDuration: cache.AudioDuration,
+			CachePath:     cachePath,
+			CacheUsed:     true,
+		}, nil
+	}
+	if send != nil {
+		send(progressEvent{Message: fmt.Sprintf("AssemblyAI: cache missing/stale, uploading audio (%s)", cacheReason)})
+	}
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
-		return nil, errors.New("AssemblyAI key is required")
+		return assemblyTranscriptResult{CachePath: cachePath}, errors.New("AssemblyAI key is required")
 	}
 
 	tempRoot := filepath.Join(runtimeWorkspaceRoot(), ".autosync-runtime", "analysis-temp")
 	_ = os.MkdirAll(tempRoot, 0755)
 	stagedAudioPath, cleanupAudio, err := stageInputPathForWindowsInDir(audioPath, tempRoot)
 	if err != nil {
-		return nil, err
+		return assemblyTranscriptResult{CachePath: cachePath}, err
 	}
 	defer cleanupAudio()
 	tempWav := filepath.Join(tempRoot, fmt.Sprintf("ai_master_%d.wav", time.Now().UnixNano()))
@@ -2495,35 +3193,35 @@ func (a *App) transcribeWithAssemblyAI(ctx context.Context, audioPath, apiKey st
 		if msg == "" {
 			msg = err.Error()
 		}
-		return nil, fmt.Errorf("prepare wav: %s", msg)
+		return assemblyTranscriptResult{CachePath: cachePath}, fmt.Errorf("prepare wav: %s", msg)
 	}
 	if send != nil {
 		send(progressEvent{Message: "AI: upload audio to AssemblyAI..."})
 	}
 	uploadURL, err := uploadAssemblyAIFile(ctx, apiKey, tempWav, send)
 	if err != nil {
-		return nil, err
+		return assemblyTranscriptResult{CachePath: cachePath}, err
 	}
 
 	body := fmt.Sprintf(`{"audio_url":"%s","speaker_labels":true,"speech_models":["universal-3-pro","universal-2"],"language_detection":true}`, uploadURL)
 	req2, err := http.NewRequestWithContext(ctx, "POST", "https://api.assemblyai.com/v2/transcript", strings.NewReader(body))
 	if err != nil {
-		return nil, err
+		return assemblyTranscriptResult{CachePath: cachePath}, err
 	}
 	req2.Header.Set("Authorization", apiKey)
 	req2.Header.Set("Content-Type", "application/json")
 	resp2, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req2)
 	if err != nil {
-		return nil, err
+		return assemblyTranscriptResult{CachePath: cachePath}, err
 	}
 	defer resp2.Body.Close()
 	transcriptBody, err := io.ReadAll(resp2.Body)
 	if err != nil {
-		return nil, err
+		return assemblyTranscriptResult{CachePath: cachePath}, err
 	}
 	var trRes AssemblyTranscriptRes
 	if err := json.Unmarshal(transcriptBody, &trRes); err != nil {
-		return nil, err
+		return assemblyTranscriptResult{CachePath: cachePath}, err
 	}
 	if resp2.StatusCode < 200 || resp2.StatusCode >= 300 {
 		message := strings.TrimSpace(trRes.Error)
@@ -2533,20 +3231,20 @@ func (a *App) transcribeWithAssemblyAI(ctx context.Context, audioPath, apiKey st
 		if message == "" {
 			message = resp2.Status
 		}
-		return nil, fmt.Errorf("AssemblyAI transcript start failed: %s", message)
+		return assemblyTranscriptResult{CachePath: cachePath}, fmt.Errorf("AssemblyAI transcript start failed: %s", message)
 	}
 	if strings.TrimSpace(trRes.ID) == "" {
 		if strings.TrimSpace(trRes.Error) != "" {
-			return nil, fmt.Errorf("AssemblyAI transcript start failed: %s", strings.TrimSpace(trRes.Error))
+			return assemblyTranscriptResult{CachePath: cachePath}, fmt.Errorf("AssemblyAI transcript start failed: %s", strings.TrimSpace(trRes.Error))
 		}
-		return nil, fmt.Errorf("AssemblyAI transcript start failed: %s", strings.TrimSpace(string(transcriptBody)))
+		return assemblyTranscriptResult{CachePath: cachePath}, fmt.Errorf("AssemblyAI transcript start failed: %s", strings.TrimSpace(string(transcriptBody)))
 	}
 
 	started := time.Now()
 	audioDuration := trRes.AudioDuration
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, errors.New("operation cancelled")
+			return assemblyTranscriptResult{CachePath: cachePath}, errors.New("operation cancelled")
 		}
 		if send != nil {
 			percent, message := estimateAssemblyAIProgress("queued", audioDuration, started)
@@ -2554,24 +3252,24 @@ func (a *App) transcribeWithAssemblyAI(ctx context.Context, audioPath, apiKey st
 		}
 		select {
 		case <-ctx.Done():
-			return nil, errors.New("operation cancelled")
+			return assemblyTranscriptResult{CachePath: cachePath}, errors.New("operation cancelled")
 		case <-time.After(3 * time.Second):
 		}
 
 		pollReq, err := http.NewRequestWithContext(ctx, "GET", "https://api.assemblyai.com/v2/transcript/"+trRes.ID, nil)
 		if err != nil {
-			return nil, err
+			return assemblyTranscriptResult{CachePath: cachePath}, err
 		}
 		pollReq.Header.Set("Authorization", apiKey)
 		pollResp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(pollReq)
 		if err != nil {
-			return nil, err
+			return assemblyTranscriptResult{CachePath: cachePath}, err
 		}
 		var pollRes AssemblyPollRes
 		err = json.NewDecoder(pollResp.Body).Decode(&pollRes)
 		pollResp.Body.Close()
 		if err != nil {
-			return nil, err
+			return assemblyTranscriptResult{CachePath: cachePath}, err
 		}
 		if pollRes.AudioDuration > 0 {
 			audioDuration = pollRes.AudioDuration
@@ -2582,12 +3280,30 @@ func (a *App) transcribeWithAssemblyAI(ctx context.Context, audioPath, apiKey st
 		}
 		switch pollRes.Status {
 		case "completed":
-			return pollRes.Utterances, nil
+			result := assemblyTranscriptResult{
+				Utterances:    pollRes.Utterances,
+				AudioDuration: audioDuration,
+				CachePath:     cachePath,
+			}
+			if len(pollRes.Utterances) > 0 {
+				savedPath, err := saveAssemblyTranscriptCache(audioPath, config, audioDuration, pollRes.Utterances)
+				result.CachePath = savedPath
+				if err != nil {
+					warning := fmt.Sprintf("AssemblyAI cache save failed: %v", err)
+					result.CacheWarnings = append(result.CacheWarnings, warning)
+					if send != nil {
+						send(progressEvent{Message: warning})
+					}
+				} else if send != nil {
+					send(progressEvent{Message: "AssemblyAI: transcript cache saved: " + savedPath})
+				}
+			}
+			return result, nil
 		case "error":
 			if pollRes.Error == "" {
 				pollRes.Error = "AssemblyAI transcription failed"
 			}
-			return nil, errors.New(pollRes.Error)
+			return assemblyTranscriptResult{CachePath: cachePath}, errors.New(pollRes.Error)
 		}
 	}
 }
@@ -2683,6 +3399,9 @@ func isRetryableAssemblyAIError(err error) bool {
 	return strings.Contains(message, "eof") ||
 		strings.Contains(message, "connection reset") ||
 		strings.Contains(message, "connection aborted") ||
+		strings.Contains(message, "forcibly closed") ||
+		strings.Contains(message, "remote host") ||
+		strings.Contains(message, "wsarecv") ||
 		strings.Contains(message, "unexpected eof") ||
 		strings.Contains(message, "broken pipe")
 }
@@ -2714,1871 +3433,6 @@ func estimateAssemblyAIProgress(status string, audioDuration float64, started ti
 		}
 		return 12, "AssemblyAI: queued"
 	}
-}
-
-func (a *App) planShorts(req shortsPlanRequest) ([]shortSegment, string, string, error) {
-	if strings.TrimSpace(req.AssemblyAIKey) == "" {
-		return nil, "", "", errors.New("для Shorts нужен ключ AssemblyAI")
-	}
-	utterances, err := a.transcribeWithAssemblyAI(context.Background(), req.MasterAudioPath, req.AssemblyAIKey, nil)
-	if err != nil {
-		return nil, "", "", err
-	}
-	count := req.ShortsCount
-	if count <= 0 {
-		count = 3
-	}
-	segments := buildHeuristicShorts(utterances, count, len(req.CameraPaths), req.PrimaryCamera-1)
-	if len(segments) == 0 {
-		return nil, "", "", errors.New("не удалось построить shorts plan")
-	}
-
-	provider := strings.TrimSpace(strings.ToLower(req.AIProvider))
-	note := "Собран heuristic shorts plan по diarization и длине реплик."
-	if provider == "gemini" || provider == "openai" {
-		if strings.TrimSpace(req.AIKey) != "" {
-			refined, err := a.refineShortsWithLLM(provider, req.AIKey, req.AIPrompt, utterances, count)
-			if err == nil && len(refined) > 0 {
-				for i := range refined {
-					if i < len(segments) {
-						segments[i].Title = refined[i].Title
-						segments[i].Reason = refined[i].Reason
-					}
-				}
-				note = "Shorts plan усилен LLM-подсказками поверх diarization."
-			} else {
-				note = "Diarization сработал, но LLM refinement не ответил; показан fallback plan."
-			}
-		}
-	}
-
-	for i := range segments {
-		segments[i].Command = shellJoin([]string{
-			a.ffmpegPath, "-y", "-ss", trimFloat(segments[i].Start, 3), "-to", trimFloat(segments[i].End, 3),
-			"-i", req.MasterAudioPath, "-c:a", "aac", fmt.Sprintf("short_%02d.m4a", i+1),
-		})
-	}
-	return segments, note, provider, nil
-}
-
-func buildHeuristicShorts(utterances []AssemblyUtterance, count, cameraCount, primaryIndex int) []shortSegment {
-	type candidate struct {
-		start float64
-		end   float64
-		text  string
-		score float64
-		cam   int
-	}
-	candidates := make([]candidate, 0, len(utterances))
-	speakerMap := map[string]int{}
-	nextCamera := 0
-	for _, utterance := range utterances {
-		start := float64(utterance.Start) / 1000.0
-		end := float64(utterance.End) / 1000.0
-		if end-start < 8 || end-start > 70 {
-			continue
-		}
-		cam, ok := speakerMap[utterance.Speaker]
-		if !ok {
-			if len(speakerMap) == 0 {
-				cam = primaryIndex
-			} else {
-				cam = nextCamera
-				if cam == primaryIndex {
-					cam++
-				}
-				if cam >= cameraCount {
-					cam = minInt(cameraCount-1, 1)
-				}
-				nextCamera++
-			}
-			speakerMap[utterance.Speaker] = cam
-		}
-		score := (end - start) + float64(len(strings.Fields(utterance.Text)))/4.0
-		candidates = append(candidates, candidate{start: start, end: end, text: strings.TrimSpace(utterance.Text), score: score, cam: cam})
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
-	if len(candidates) > count {
-		candidates = candidates[:count]
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].start < candidates[j].start })
-	segments := make([]shortSegment, 0, len(candidates))
-	for i, item := range candidates {
-		title := fmt.Sprintf("Short %d", i+1)
-		if item.text != "" {
-			words := strings.Fields(item.text)
-			if len(words) > 8 {
-				words = words[:8]
-			}
-			title = strings.Join(words, " ")
-		}
-		segments = append(segments, shortSegment{
-			Title:      title,
-			Start:      round(item.start, 3),
-			End:        round(item.end, 3),
-			Reason:     "Длинная реплика с высоким conversational weight.",
-			CameraHint: item.cam + 1,
-		})
-	}
-	return segments
-}
-
-func normalizeShortsPlanRequest(req shortsPlanRequest) shortsPlanRequest {
-	if strings.TrimSpace(req.VideoPath) == "" && len(req.CameraPaths) > 0 {
-		index := req.PrimaryCamera - 1
-		if index < 0 || index >= len(req.CameraPaths) {
-			index = 0
-		}
-		req.VideoPath = strings.TrimSpace(req.CameraPaths[index])
-	}
-	if strings.TrimSpace(req.AudioPath) == "" {
-		req.AudioPath = strings.TrimSpace(req.MasterAudioPath)
-	}
-	return req
-}
-
-func buildShortTitleFromText(text string, index int) string {
-	title := fmt.Sprintf("Clip %d", index)
-	if strings.TrimSpace(text) == "" {
-		return title
-	}
-	words := strings.Fields(text)
-	if len(words) > 8 {
-		words = words[:8]
-	}
-	title = strings.TrimSpace(strings.Join(words, " "))
-	if title == "" {
-		return fmt.Sprintf("Clip %d", index)
-	}
-	return title
-}
-
-func (a *App) buildShortPreviewCommand(videoPath string, syncDelay float64, segment shortSegment) string {
-	videoStart := math.Max(0, segment.Start-syncDelay)
-	videoEnd := math.Max(videoStart+0.25, segment.End-syncDelay)
-	return shellJoin([]string{
-		a.ffmpegPath,
-		"-y",
-		"-ss", trimFloat(videoStart, 3),
-		"-to", trimFloat(videoEnd, 3),
-		"-i", videoPath,
-		"-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-		"-c:v", "libx264",
-		"-preset", "medium",
-		"-crf", "18",
-		"-c:a", "aac",
-		fmt.Sprintf("%s_preview_youtube-shorts.mp4", sanitizeShortLabel(segment.Title)),
-	})
-}
-
-func (a *App) buildShortsPlanResponse(req shortsPlanRequest, send func(progressEvent)) (shortsPlanResponse, error) {
-	req = normalizeShortsPlanRequest(req)
-	ctx, cancel := a.beginCancelableTask()
-	defer a.endCancelableTask(cancel)
-	if strings.TrimSpace(req.AssemblyAIKey) == "" {
-		return shortsPlanResponse{}, errors.New("AssemblyAI key is required for Shorts / Reels")
-	}
-	if send != nil {
-		send(progressEvent{Message: "Shorts: validating sources..."})
-	}
-
-	transcriptSource := strings.TrimSpace(req.AudioPath)
-	timelineSource := "video"
-	syncDelay := 0.0
-	timelineDuration := 0.0
-	if transcriptSource == "" {
-		transcriptSource = strings.TrimSpace(req.VideoPath)
-		timelineDuration, _ = a.probeDuration(req.VideoPath)
-	} else {
-		if send != nil {
-			send(progressEvent{Message: "Shorts: measuring sync between video and master audio..."})
-		}
-		metrics, err := a.analyzeSync(req.VideoPath, req.AudioPath, req.AnalyzeSeconds, req.MaxLagSeconds)
-		if err != nil {
-			return shortsPlanResponse{}, fmt.Errorf("failed to align video with master audio for shorts: %w", err)
-		}
-		syncDelay = metrics.DelaySeconds
-		timelineSource = "master-audio"
-		timelineDuration, _ = a.probeDuration(req.AudioPath)
-	}
-	if timelineDuration <= 0 {
-		timelineDuration, _ = a.probeDuration(transcriptSource)
-	}
-
-	if send != nil {
-		send(progressEvent{Message: "Shorts: sending audio to AssemblyAI..."})
-	}
-	utterances, err := a.transcribeWithAssemblyAI(ctx, transcriptSource, req.AssemblyAIKey, func(event progressEvent) {
-		if send == nil {
-			return
-		}
-		send(progressEvent{Percent: event.Percent, Message: event.Message})
-	})
-	if err != nil {
-		return shortsPlanResponse{}, err
-	}
-	if send != nil {
-		send(progressEvent{Message: "Shorts: assembling clip candidates..."})
-	}
-
-	count := req.ShortsCount
-	if count <= 0 {
-		count = 3
-	}
-	segments := buildHeuristicShorts(utterances, count, 1, 0)
-	if len(segments) == 0 {
-		return shortsPlanResponse{}, errors.New("unable to build a shorts plan from the transcript")
-	}
-
-	provider := strings.TrimSpace(strings.ToLower(req.AIProvider))
-	note := "Heuristic shorts plan built from speaker timing and utterance weight."
-	if provider == "gemini" || provider == "openai" {
-		if strings.TrimSpace(req.AIKey) != "" {
-			if send != nil {
-				send(progressEvent{Message: "Shorts: refining titles with the selected AI model..."})
-			}
-			refined, err := a.refineShortsWithLLM(provider, req.AIKey, req.AIPrompt, utterances, count)
-			if err == nil && len(refined) > 0 {
-				for i := range refined {
-					if i >= len(segments) {
-						break
-					}
-					if strings.TrimSpace(refined[i].Title) != "" {
-						segments[i].Title = strings.TrimSpace(refined[i].Title)
-					}
-					if strings.TrimSpace(refined[i].Reason) != "" {
-						segments[i].Reason = strings.TrimSpace(refined[i].Reason)
-					}
-					if refined[i].End > refined[i].Start {
-						segments[i].Start = round(refined[i].Start, 3)
-						segments[i].End = round(refined[i].End, 3)
-					}
-				}
-				note = "Shorts plan was refined with LLM suggestions on top of the transcript timing."
-			} else {
-				note = "Transcript plan built successfully, but LLM refinement did not return a usable result."
-			}
-		}
-	}
-
-	for i := range segments {
-		segments[i].ID = fmt.Sprintf("clip-%02d", i+1)
-		if strings.TrimSpace(segments[i].Title) == "" {
-			segments[i].Title = buildShortTitleFromText("", i+1)
-		}
-		segments[i].Duration = round(math.Max(0, segments[i].End-segments[i].Start), 3)
-		segments[i].Enabled = true
-		segments[i].CameraHint = 1
-		segments[i].PreviewCommand = a.buildShortPreviewCommand(req.VideoPath, syncDelay, segments[i])
-		segments[i].Command = segments[i].PreviewCommand
-	}
-	if send != nil {
-		send(progressEvent{Message: "Shorts: finalizing plan..."})
-	}
-
-	return shortsPlanResponse{
-		Provider:         provider,
-		Segments:         segments,
-		Utterances:       utterances,
-		Note:             note,
-		TimelineSource:   timelineSource,
-		SyncDelaySeconds: round(syncDelay, 3),
-		TimelineDuration: round(timelineDuration, 3),
-	}, nil
-}
-
-func (a *App) refineShortsWithLLM(provider, apiKey, prompt string, utterances []AssemblyUtterance, count int) ([]shortSegment, error) {
-	type llmSegment struct {
-		Title  string  `json:"title"`
-		Reason string  `json:"reason"`
-		Start  float64 `json:"start"`
-		End    float64 `json:"end"`
-	}
-	transcriptLines := make([]string, 0, len(utterances))
-	for _, utterance := range utterances {
-		transcriptLines = append(transcriptLines, fmt.Sprintf("[%0.2f-%0.2f] %s: %s", float64(utterance.Start)/1000.0, float64(utterance.End)/1000.0, utterance.Speaker, utterance.Text))
-	}
-	userPrompt := strings.TrimSpace(prompt)
-	if userPrompt == "" {
-		userPrompt = "Find the strongest short-form highlight moments."
-	}
-	systemPrompt := fmt.Sprintf("Return JSON array only. Pick up to %d highlight segments for short videos. Fields: title, reason, start, end.", count)
-	fullPrompt := systemPrompt + "\n\n" + userPrompt + "\n\nTranscript:\n" + strings.Join(transcriptLines, "\n")
-
-	var body []byte
-	var req *http.Request
-	var err error
-	switch provider {
-	case "gemini":
-		payload := map[string]any{
-			"contents": []map[string]any{{"parts": []map[string]string{{"text": fullPrompt}}}},
-		}
-		body, _ = json.Marshal(payload)
-		req, err = http.NewRequest("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent?key="+apiKey, bytes.NewReader(body))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-	case "openai":
-		payload := map[string]any{
-			"model": "gpt-4.1-mini",
-			"input": fullPrompt,
-		}
-		body, _ = json.Marshal(payload)
-		req, err = http.NewRequest("POST", "https://api.openai.com/v1/responses", bytes.NewReader(body))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-		}
-	default:
-		return nil, errors.New("unsupported ai provider")
-	}
-	if err != nil {
-		return nil, err
-	}
-	resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	extractJSON := func(text string) string {
-		start := strings.Index(text, "[")
-		end := strings.LastIndex(text, "]")
-		if start >= 0 && end > start {
-			return text[start : end+1]
-		}
-		return text
-	}
-
-	text := string(raw)
-	if provider == "gemini" {
-		var payload struct {
-			Candidates []struct {
-				Content struct {
-					Parts []struct {
-						Text string `json:"text"`
-					} `json:"parts"`
-				} `json:"content"`
-			} `json:"candidates"`
-		}
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
-		}
-		if len(payload.Candidates) == 0 || len(payload.Candidates[0].Content.Parts) == 0 {
-			return nil, errors.New("empty Gemini response")
-		}
-		text = payload.Candidates[0].Content.Parts[0].Text
-	} else if provider == "openai" {
-		var payload struct {
-			Output []struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"output"`
-		}
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
-		}
-		if len(payload.Output) == 0 || len(payload.Output[0].Content) == 0 {
-			return nil, errors.New("empty OpenAI response")
-		}
-		text = payload.Output[0].Content[0].Text
-	}
-	text = extractJSON(text)
-
-	var parsed []llmSegment
-	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
-		return nil, err
-	}
-	segments := make([]shortSegment, 0, len(parsed))
-	for _, item := range parsed {
-		segments = append(segments, shortSegment{
-			Title:  item.Title,
-			Start:  item.Start,
-			End:    item.End,
-			Reason: item.Reason,
-		})
-	}
-	return segments, nil
-}
-
-func shortRenderPresetCatalog() map[string]shortRenderPreset {
-	return map[string]shortRenderPreset{
-		"youtube-shorts":    {ID: "youtube-shorts", FileSuffix: "youtube-shorts", Width: 1080, Height: 1920},
-		"tiktok":            {ID: "tiktok", FileSuffix: "tiktok", Width: 1080, Height: 1920},
-		"instagram-reels":   {ID: "instagram-reels", FileSuffix: "instagram-reels", Width: 1080, Height: 1920},
-		"square":            {ID: "square", FileSuffix: "square", Width: 1080, Height: 1080},
-		"feed":              {ID: "feed", FileSuffix: "feed", Width: 1080, Height: 1350},
-		"story":             {ID: "story", FileSuffix: "story", Width: 1080, Height: 1920},
-		"horizontal-teaser": {ID: "horizontal-teaser", FileSuffix: "horizontal-teaser", Width: 1920, Height: 1080},
-	}
-}
-
-func defaultShortRenderPresetIDs() []string {
-	return []string{
-		"youtube-shorts",
-		"tiktok",
-		"instagram-reels",
-	}
-}
-
-func resolveShortRenderPresets(ids []string) []shortRenderPreset {
-	catalog := shortRenderPresetCatalog()
-	if len(ids) == 0 {
-		return []shortRenderPreset{
-			{ID: "source-original", FileSuffix: "source"},
-		}
-	}
-	presets := make([]shortRenderPreset, 0, len(ids))
-	seen := map[string]bool{}
-	for _, raw := range ids {
-		id := strings.TrimSpace(strings.ToLower(raw))
-		preset, ok := catalog[id]
-		if !ok || seen[id] {
-			continue
-		}
-		presets = append(presets, preset)
-		seen[id] = true
-	}
-	return presets
-}
-
-func sanitizeShortLabel(value string) string {
-	value = strings.TrimSpace(strings.ToLower(value))
-	if value == "" {
-		return "clip"
-	}
-	var builder strings.Builder
-	lastDash := false
-	for _, r := range value {
-		isAlpha := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
-		if isAlpha {
-			builder.WriteRune(r)
-			lastDash = false
-			continue
-		}
-		if !lastDash {
-			builder.WriteRune('-')
-			lastDash = true
-		}
-	}
-	slug := strings.Trim(builder.String(), "-")
-	if slug == "" {
-		return "clip"
-	}
-	if len(slug) > 48 {
-		slug = strings.Trim(slug[:48], "-")
-	}
-	if slug == "" {
-		return "clip"
-	}
-	return slug
-}
-
-func shortOutputBaseName(segment shortSegment, order int) string {
-	return fmt.Sprintf("%02d_%s", order, sanitizeShortLabel(segment.Title))
-}
-
-func buildShortVideoFilter(preset shortRenderPreset) string {
-	filters := make([]string, 0, 4)
-	if preset.Width > 0 && preset.Height > 0 {
-		filters = append(filters,
-			fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase", preset.Width, preset.Height),
-			fmt.Sprintf("crop=%d:%d", preset.Width, preset.Height),
-		)
-	}
-	filters = append(filters, "setsar=1")
-	return strings.Join(filters, ",")
-}
-
-type captionChunk struct {
-	Text  string
-	Start float64
-	End   float64
-}
-
-func shortCaptionFontSize(preset shortRenderPreset) int {
-	if preset.Height > preset.Width {
-		return maxInt(22, preset.Height/48)
-	}
-	if preset.Width == preset.Height {
-		return maxInt(24, preset.Height/42)
-	}
-	return maxInt(24, preset.Height/36)
-}
-
-func captionLayoutProfile(preset shortRenderPreset) (wordsPerLine, wordsPerChunk, maxCharsPerLine, maxCharsPerChunk int) {
-	if preset.Height > preset.Width {
-		return 2, 3, 16, 22
-	}
-	if preset.Width == preset.Height {
-		return 3, 4, 20, 28
-	}
-	if preset.Width >= 1600 {
-		return 5, 7, 28, 46
-	}
-	return 4, 6, 24, 40
-}
-
-func buildTimedCaptionChunks(utterances []AssemblyUtterance, timelineStart, timelineEnd float64, wordsPerChunk, maxCharsPerChunk int) []captionChunk {
-	if len(utterances) == 0 || timelineEnd <= timelineStart {
-		return nil
-	}
-	chunks := make([]captionChunk, 0, len(utterances)*2)
-	for _, utterance := range utterances {
-		utteranceStart := float64(utterance.Start) / 1000.0
-		utteranceEnd := float64(utterance.End) / 1000.0
-		if utteranceEnd <= timelineStart || utteranceStart >= timelineEnd {
-			continue
-		}
-		relativeStart := math.Max(0, utteranceStart-timelineStart)
-		relativeEnd := math.Min(timelineEnd-timelineStart, utteranceEnd-timelineStart)
-		if relativeEnd-relativeStart < 0.2 {
-			continue
-		}
-		if len(utterance.Words) > 0 {
-			wordChunks := splitTimedCaptionWordChunks(utterance.Words, timelineStart, timelineEnd, wordsPerChunk, maxCharsPerChunk)
-			if len(wordChunks) > 0 {
-				chunks = append(chunks, wordChunks...)
-				continue
-			}
-		}
-		parts := splitCaptionChunks(strings.TrimSpace(utterance.Text), wordsPerChunk, maxCharsPerChunk)
-		chunks = append(chunks, buildEstimatedCaptionChunks(parts, relativeStart, relativeEnd)...)
-	}
-	return chunks
-}
-
-func buildUtteranceCaptionChunks(utterances []AssemblyUtterance, timelineStart, timelineEnd float64) []captionChunk {
-	if len(utterances) == 0 || timelineEnd <= timelineStart {
-		return nil
-	}
-	chunks := make([]captionChunk, 0, len(utterances))
-	for _, utterance := range utterances {
-		utteranceStart := float64(utterance.Start) / 1000.0
-		utteranceEnd := float64(utterance.End) / 1000.0
-		if utteranceEnd <= timelineStart || utteranceStart >= timelineEnd {
-			continue
-		}
-		start := math.Max(0, utteranceStart-timelineStart)
-		end := math.Min(timelineEnd-timelineStart, utteranceEnd-timelineStart)
-		text := strings.TrimSpace(strings.ReplaceAll(utterance.Text, "\n", " "))
-		if text == "" || end-start < 0.15 {
-			continue
-		}
-		chunks = append(chunks, captionChunk{
-			Text:  text,
-			Start: start,
-			End:   end,
-		})
-	}
-	return chunks
-}
-
-func splitUtteranceSentences(text string) []string {
-	text = strings.TrimSpace(strings.ReplaceAll(text, "\n", " "))
-	if text == "" {
-		return nil
-	}
-	var parts []string
-	var current strings.Builder
-	for _, r := range text {
-		current.WriteRune(r)
-		switch r {
-		case '.', '!', '?', '…':
-			segment := strings.TrimSpace(current.String())
-			if segment != "" {
-				parts = append(parts, segment)
-			}
-			current.Reset()
-		}
-	}
-	if tail := strings.TrimSpace(current.String()); tail != "" {
-		parts = append(parts, tail)
-	}
-	cleaned := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(strings.Join(strings.Fields(part), " "))
-		if part != "" {
-			cleaned = append(cleaned, part)
-		}
-	}
-	if len(cleaned) == 0 {
-		return []string{text}
-	}
-	return cleaned
-}
-
-func buildSentenceCaptionChunks(utterances []AssemblyUtterance, timelineStart, timelineEnd float64) []captionChunk {
-	if len(utterances) == 0 || timelineEnd <= timelineStart {
-		return nil
-	}
-	chunks := make([]captionChunk, 0, len(utterances)*2)
-	for _, utterance := range utterances {
-		utteranceStart := float64(utterance.Start) / 1000.0
-		utteranceEnd := float64(utterance.End) / 1000.0
-		if utteranceEnd <= timelineStart || utteranceStart >= timelineEnd {
-			continue
-		}
-		start := math.Max(0, utteranceStart-timelineStart)
-		end := math.Min(timelineEnd-timelineStart, utteranceEnd-timelineStart)
-		if end-start < 0.15 {
-			continue
-		}
-		parts := splitUtteranceSentences(utterance.Text)
-		if len(parts) <= 1 {
-			text := strings.TrimSpace(strings.Join(strings.Fields(utterance.Text), " "))
-			if text != "" {
-				chunks = append(chunks, captionChunk{Text: text, Start: start, End: end})
-			}
-			continue
-		}
-		chunks = append(chunks, buildEstimatedCaptionChunks(parts, start, end)...)
-	}
-	return chunks
-}
-
-func splitTimedCaptionWordChunks(words []AssemblyWord, timelineStart, timelineEnd float64, wordsPerChunk, maxCharsPerChunk int) []captionChunk {
-	if len(words) == 0 {
-		return nil
-	}
-	if wordsPerChunk < 2 {
-		wordsPerChunk = 2
-	}
-	if maxCharsPerChunk < 18 {
-		maxCharsPerChunk = 18
-	}
-	chunks := make([]captionChunk, 0, (len(words)+wordsPerChunk-1)/wordsPerChunk)
-	currentWords := make([]AssemblyWord, 0, wordsPerChunk)
-	currentText := make([]string, 0, wordsPerChunk)
-	flush := func() {
-		if len(currentWords) == 0 {
-			return
-		}
-		start := math.Max(0, float64(currentWords[0].Start)/1000.0-timelineStart)
-		end := math.Min(timelineEnd-timelineStart, float64(currentWords[len(currentWords)-1].End)/1000.0-timelineStart)
-		if end-start >= 0.12 {
-			chunks = append(chunks, captionChunk{
-				Text:  strings.Join(currentText, " "),
-				Start: start,
-				End:   end,
-			})
-		}
-		currentWords = currentWords[:0]
-		currentText = currentText[:0]
-	}
-	for _, word := range words {
-		wordText := strings.TrimSpace(word.Text)
-		if wordText == "" {
-			continue
-		}
-		wordStart := float64(word.Start) / 1000.0
-		wordEnd := float64(word.End) / 1000.0
-		if wordEnd <= timelineStart || wordStart >= timelineEnd {
-			continue
-		}
-		candidate := strings.TrimSpace(strings.Join(append(currentText, wordText), " "))
-		shouldFlush := len(currentText) > 0 && (len(currentText) >= wordsPerChunk || utf8.RuneCountInString(candidate) > maxCharsPerChunk)
-		if shouldFlush {
-			flush()
-		}
-		currentWords = append(currentWords, word)
-		currentText = append(currentText, wordText)
-		if len(currentText) >= 2 && hasCaptionBreakPunctuation(wordText) {
-			flush()
-		}
-	}
-	flush()
-	return chunks
-}
-
-func buildEstimatedCaptionChunks(parts []string, relativeStart, relativeEnd float64) []captionChunk {
-	if len(parts) == 0 || relativeEnd <= relativeStart {
-		return nil
-	}
-	chunks := make([]captionChunk, 0, len(parts))
-	totalWords := 0
-	wordCounts := make([]int, 0, len(parts))
-	for _, part := range parts {
-		count := len(strings.Fields(part))
-		if count <= 0 {
-			count = 1
-		}
-		wordCounts = append(wordCounts, count)
-		totalWords += count
-	}
-	available := relativeEnd - relativeStart
-	cursor := relativeStart
-	for index, part := range parts {
-		duration := available / float64(len(parts))
-		if totalWords > 0 {
-			duration = available * (float64(wordCounts[index]) / float64(totalWords))
-		}
-		if duration < 0.45 {
-			duration = 0.45
-		}
-		start := cursor
-		end := math.Min(relativeEnd, start+duration)
-		if index == len(parts)-1 || end >= relativeEnd {
-			end = relativeEnd
-		}
-		cursor = end
-		if end-start < 0.15 {
-			continue
-		}
-		chunks = append(chunks, captionChunk{
-			Text:  part,
-			Start: start,
-			End:   end,
-		})
-	}
-	return chunks
-}
-
-func drawtextFontArg(fontName string) string {
-	if runtime.GOOS != "windows" {
-		return ""
-	}
-	fontCandidates := map[string][]struct {
-		fsPath     string
-		ffmpegPath string
-	}{
-		"arial": {
-			{fsPath: `C:\Windows\Fonts\arial.ttf`, ffmpegPath: `C\:/Windows/Fonts/arial.ttf`},
-			{fsPath: `C:\Windows\Fonts\ARIAL.TTF`, ffmpegPath: `C\:/Windows/Fonts/ARIAL.TTF`},
-		},
-		"verdana": {
-			{fsPath: `C:\Windows\Fonts\verdana.ttf`, ffmpegPath: `C\:/Windows/Fonts/verdana.ttf`},
-			{fsPath: `C:\Windows\Fonts\VERDANA.TTF`, ffmpegPath: `C\:/Windows/Fonts/VERDANA.TTF`},
-		},
-		"tahoma": {
-			{fsPath: `C:\Windows\Fonts\tahoma.ttf`, ffmpegPath: `C\:/Windows/Fonts/tahoma.ttf`},
-			{fsPath: `C:\Windows\Fonts\TAHOMA.TTF`, ffmpegPath: `C\:/Windows/Fonts/TAHOMA.TTF`},
-		},
-		"trebuchet-ms": {
-			{fsPath: `C:\Windows\Fonts\trebuc.ttf`, ffmpegPath: `C\:/Windows/Fonts/trebuc.ttf`},
-			{fsPath: `C:\Windows\Fonts\TREBUC.TTF`, ffmpegPath: `C\:/Windows/Fonts/TREBUC.TTF`},
-		},
-		"georgia": {
-			{fsPath: `C:\Windows\Fonts\georgia.ttf`, ffmpegPath: `C\:/Windows/Fonts/georgia.ttf`},
-			{fsPath: `C:\Windows\Fonts\GEORGIA.TTF`, ffmpegPath: `C\:/Windows/Fonts/GEORGIA.TTF`},
-		},
-		"montserrat": {
-			{fsPath: `C:\Windows\Fonts\Montserrat-Regular.ttf`, ffmpegPath: `C\:/Windows/Fonts/Montserrat-Regular.ttf`},
-			{fsPath: `C:\Windows\Fonts\MONTSERRAT-REGULAR.TTF`, ffmpegPath: `C\:/Windows/Fonts/MONTSERRAT-REGULAR.TTF`},
-			{fsPath: `C:\Windows\Fonts\Montserrat.ttf`, ffmpegPath: `C\:/Windows/Fonts/Montserrat.ttf`},
-		},
-		"segoe-ui": {
-			{fsPath: `C:\Windows\Fonts\segoeui.ttf`, ffmpegPath: `C\:/Windows/Fonts/segoeui.ttf`},
-			{fsPath: `C:\Windows\Fonts\SEGOEUI.TTF`, ffmpegPath: `C\:/Windows/Fonts/SEGOEUI.TTF`},
-		},
-	}
-	order := []string{strings.TrimSpace(strings.ToLower(fontName)), "segoe-ui", "arial", "verdana", "tahoma", "trebuchet-ms", "georgia", "montserrat"}
-	seen := map[string]bool{}
-	for _, key := range order {
-		if key == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		for _, item := range fontCandidates[key] {
-			if _, err := os.Stat(item.fsPath); err == nil {
-				return fmt.Sprintf("fontfile='%s':", item.ffmpegPath)
-			}
-		}
-	}
-	return ""
-}
-
-func wrapCaptionText(text string, wordsPerLine, maxCharsPerLine int) string {
-	words := strings.Fields(strings.ReplaceAll(text, "\n", " "))
-	if len(words) == 0 {
-		return ""
-	}
-	if wordsPerLine < 2 {
-		wordsPerLine = 2
-	}
-	if maxCharsPerLine < 12 {
-		maxCharsPerLine = 12
-	}
-	lines := make([]string, 0, 2)
-	current := make([]string, 0, wordsPerLine)
-	for _, word := range words {
-		candidate := strings.TrimSpace(strings.Join(append(current, word), " "))
-		if len(current) > 0 && (len(current) >= wordsPerLine || utf8.RuneCountInString(candidate) > maxCharsPerLine) {
-			lines = append(lines, strings.Join(current, " "))
-			current = []string{word}
-			if len(lines) == 2 {
-				break
-			}
-			continue
-		}
-		current = append(current, word)
-	}
-	if len(lines) < 2 && len(current) > 0 {
-		lines = append(lines, strings.Join(current, " "))
-	}
-	consumedWords := 0
-	for _, line := range lines {
-		consumedWords += len(strings.Fields(line))
-	}
-	if consumedWords < len(words) && len(lines) > 0 {
-		lines[len(lines)-1] = strings.TrimSpace(lines[len(lines)-1] + " " + strings.Join(words[consumedWords:], " "))
-	}
-	return strings.Join(lines, "\n")
-}
-
-func forceBalancedTwoLineCaption(text string, maxCharsPerLine int) string {
-	words := strings.Fields(strings.ReplaceAll(text, "\n", " "))
-	if len(words) < 2 {
-		return strings.TrimSpace(text)
-	}
-	bestSplit := 1
-	bestScore := math.MaxFloat64
-	for i := 1; i < len(words); i++ {
-		left := strings.Join(words[:i], " ")
-		right := strings.Join(words[i:], " ")
-		leftLen := utf8.RuneCountInString(left)
-		rightLen := utf8.RuneCountInString(right)
-		penalty := math.Abs(float64(leftLen - rightLen))
-		if leftLen > maxCharsPerLine {
-			penalty += float64((leftLen - maxCharsPerLine) * 4)
-		}
-		if rightLen > maxCharsPerLine {
-			penalty += float64((rightLen - maxCharsPerLine) * 4)
-		}
-		if penalty < bestScore {
-			bestScore = penalty
-			bestSplit = i
-		}
-	}
-	left := strings.TrimSpace(strings.Join(words[:bestSplit], " "))
-	right := strings.TrimSpace(strings.Join(words[bestSplit:], " "))
-	if left == "" || right == "" {
-		return strings.TrimSpace(text)
-	}
-	return left + "\n" + right
-}
-
-func splitCaptionChunks(text string, wordsPerChunk, maxCharsPerChunk int) []string {
-	words := strings.Fields(strings.ReplaceAll(text, "\n", " "))
-	if len(words) == 0 {
-		return nil
-	}
-	if wordsPerChunk < 2 {
-		wordsPerChunk = 2
-	}
-	if maxCharsPerChunk < 18 {
-		maxCharsPerChunk = 18
-	}
-	chunks := make([]string, 0, (len(words)+wordsPerChunk-1)/wordsPerChunk)
-	current := make([]string, 0, wordsPerChunk)
-	flush := func(force bool) {
-		if len(current) == 0 {
-			return
-		}
-		if !force && len(current) < 2 {
-			return
-		}
-		chunks = append(chunks, strings.Join(current, " "))
-		current = current[:0]
-	}
-	for _, word := range words {
-		candidate := strings.TrimSpace(strings.Join(append(current, word), " "))
-		shouldFlush := len(current) > 0 && (len(current) >= wordsPerChunk || utf8.RuneCountInString(candidate) > maxCharsPerChunk)
-		if shouldFlush {
-			flush(true)
-		}
-		current = append(current, word)
-		if len(current) >= 2 && hasCaptionBreakPunctuation(word) {
-			flush(true)
-		}
-	}
-	flush(true)
-	return chunks
-}
-
-func hasCaptionBreakPunctuation(word string) bool {
-	word = strings.TrimSpace(word)
-	if word == "" {
-		return false
-	}
-	last := word[len(word)-1]
-	switch last {
-	case '.', ',', '!', '?', ';', ':':
-		return true
-	default:
-		return false
-	}
-}
-
-func escapeDrawtextText(text string) string {
-	replacer := strings.NewReplacer(
-		"\\", "\\\\",
-		":", "\\:",
-		"'", "\\'",
-		"%", "\\%",
-		",", "\\,",
-		";", "\\;",
-		"[", "\\[",
-		"]", "\\]",
-		"\r", "",
-	)
-	return replacer.Replace(text)
-}
-
-type fullCaptionArtifacts struct {
-	SRTPath     string
-	TextPath    string
-	ASSPath     string
-	WorkASSPath string
-	Cleanup     func()
-}
-
-type renderTrimWindow struct {
-	VideoStart float64
-	VideoEnd   float64
-	AudioStart float64
-	AudioEnd   float64
-	Duration   float64
-}
-
-type fullSubtitleStyle struct {
-	FontName         string
-	BackColourASS    string
-	OutlineColourASS string
-	BoxColorFFMPEG   string
-	OutlineSize      float64
-	BorderStyle      int
-}
-
-func buildFullInterviewCaptionChunks(utterances []AssemblyUtterance, timelineDuration float64) []captionChunk {
-	if timelineDuration <= 0 {
-		return nil
-	}
-	return buildSentenceCaptionChunks(utterances, 0, timelineDuration)
-}
-
-func buildFullTranscriptText(utterances []AssemblyUtterance, timelineDuration float64) string {
-	if len(utterances) == 0 || timelineDuration <= 0 {
-		return ""
-	}
-	lines := make([]string, 0, len(utterances))
-	for _, utterance := range utterances {
-		start := float64(utterance.Start) / 1000.0
-		end := float64(utterance.End) / 1000.0
-		if end <= 0 || start >= timelineDuration {
-			continue
-		}
-		text := strings.TrimSpace(utterance.Text)
-		if text == "" {
-			continue
-		}
-		speaker := strings.TrimSpace(utterance.Speaker)
-		if speaker != "" {
-			lines = append(lines, fmt.Sprintf("%s: %s", speaker, text))
-			continue
-		}
-		lines = append(lines, text)
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n\n"))
-}
-
-func formatSRTTimestamp(seconds float64) string {
-	if seconds < 0 {
-		seconds = 0
-	}
-	totalMS := int(math.Round(seconds * 1000))
-	hours := totalMS / 3600000
-	totalMS -= hours * 3600000
-	minutes := totalMS / 60000
-	totalMS -= minutes * 60000
-	secs := totalMS / 1000
-	millis := totalMS % 1000
-	return fmt.Sprintf("%02d:%02d:%02d,%03d", hours, minutes, secs, millis)
-}
-
-func formatASSTimestamp(seconds float64) string {
-	if seconds < 0 {
-		seconds = 0
-	}
-	totalCS := int(math.Round(seconds * 100))
-	hours := totalCS / 360000
-	totalCS -= hours * 360000
-	minutes := totalCS / 6000
-	totalCS -= minutes * 6000
-	secs := totalCS / 100
-	centis := totalCS % 100
-	return fmt.Sprintf("%d:%02d:%02d.%02d", hours, minutes, secs, centis)
-}
-
-func escapeASSText(text string) string {
-	replacer := strings.NewReplacer(
-		"\\", "\\\\",
-		"{", "(",
-		"}", ")",
-		"\r", "",
-		"\n", "\\N",
-	)
-	return replacer.Replace(strings.TrimSpace(text))
-}
-
-func buildSRTFromCaptionChunks(chunks []captionChunk) string {
-	var builder strings.Builder
-	index := 0
-	for _, chunk := range chunks {
-		text := strings.TrimSpace(chunk.Text)
-		if text == "" || chunk.End-chunk.Start < 0.15 {
-			continue
-		}
-		index++
-		builder.WriteString(strconv.Itoa(index))
-		builder.WriteString("\n")
-		builder.WriteString(formatSRTTimestamp(chunk.Start))
-		builder.WriteString(" --> ")
-		builder.WriteString(formatSRTTimestamp(chunk.End))
-		builder.WriteString("\n")
-		builder.WriteString(strings.TrimSpace(chunk.Text))
-		builder.WriteString("\n\n")
-	}
-	return strings.TrimSpace(builder.String()) + "\n"
-}
-
-func buildASSFromCaptionChunks(chunks []captionChunk) string {
-	return buildASSFromCaptionChunksWithStyle(chunks, 1920, 1080, resolveFullSubtitleStyle("", "", 50))
-}
-
-func normalizeFontKey(fontName string) string {
-	return strings.TrimSpace(strings.ToLower(fontName))
-}
-
-func normalizeSubtitleOpacity(opacity int) int {
-	if opacity < 0 {
-		return 0
-	}
-	if opacity > 100 {
-		return 100
-	}
-	return opacity
-}
-
-func resolveFullSubtitleStyle(fontName, bgColor string, opacity int) fullSubtitleStyle {
-	allowedFonts := map[string]string{
-		"segoe-ui":     "Segoe UI",
-		"arial":        "Arial",
-		"verdana":      "Verdana",
-		"tahoma":       "Tahoma",
-		"trebuchet-ms": "Trebuchet MS",
-		"georgia":      "Georgia",
-		"montserrat":   "Montserrat",
-	}
-	fontKey := strings.TrimSpace(strings.ToLower(fontName))
-	resolvedFont := allowedFonts[fontKey]
-	if resolvedFont == "" {
-		if direct, ok := allowedFonts[strings.TrimSpace(fontName)]; ok {
-			resolvedFont = direct
-		}
-	}
-	if resolvedFont == "" {
-		resolvedFont = "Segoe UI"
-	}
-	opacity = normalizeSubtitleOpacity(opacity)
-	outlineSize := 1.4
-	if fontKey == "montserrat" {
-		outlineSize = 2.0
-	}
-	borderStyle := 3
-	if opacity <= 0 {
-		borderStyle = 1
-	}
-	return fullSubtitleStyle{
-		FontName:         resolvedFont,
-		BackColourASS:    assBackColourFromHex(bgColor, opacity),
-		OutlineColourASS: "&H00000000",
-		BoxColorFFMPEG:   ffmpegBoxColorFromHex(bgColor, opacity),
-		OutlineSize:      outlineSize,
-		BorderStyle:      borderStyle,
-	}
-}
-
-func assBackColourFromHex(hex string, opacity int) string {
-	value := strings.TrimSpace(strings.TrimPrefix(hex, "#"))
-	if len(value) != 6 {
-		opacity = normalizeSubtitleOpacity(opacity)
-		alpha := 255 - int(math.Round(float64(opacity)*255.0/100.0))
-		return fmt.Sprintf("&H%02X000000", alpha)
-	}
-	parsed, err := strconv.ParseUint(value, 16, 32)
-	if err != nil {
-		opacity = normalizeSubtitleOpacity(opacity)
-		alpha := 255 - int(math.Round(float64(opacity)*255.0/100.0))
-		return fmt.Sprintf("&H%02X000000", alpha)
-	}
-	r := byte(parsed >> 16)
-	g := byte(parsed >> 8)
-	b := byte(parsed)
-	alpha := 255 - int(math.Round(float64(normalizeSubtitleOpacity(opacity))*255.0/100.0))
-	return fmt.Sprintf("&H%02X%02X%02X%02X", alpha, b, g, r)
-}
-
-func ffmpegBoxColorFromHex(hex string, opacity int) string {
-	value := strings.TrimSpace(strings.TrimPrefix(hex, "#"))
-	if len(value) != 6 {
-		value = "000000"
-	}
-	if _, err := strconv.ParseUint(value, 16, 32); err != nil {
-		value = "000000"
-	}
-	alpha := float64(normalizeSubtitleOpacity(opacity)) / 100.0
-	return fmt.Sprintf("0x%s@%.2f", strings.ToUpper(value), alpha)
-}
-
-func subtitleLayoutProfile(width, height int, fontName string) (fontSize, marginH, marginV, wordsPerLine, maxCharsPerLine int) {
-	isMontserrat := normalizeFontKey(fontName) == "montserrat"
-	switch {
-	case height > width:
-		fontSize = maxInt(36, int(math.Round(float64(height)*0.035)))
-		marginH = maxInt(38, int(math.Round(float64(width)*0.04)))
-		marginV = maxInt(220, int(math.Round(float64(height)*0.205)))
-		wordsPerLine = 4
-		maxCharsPerLine = 24
-		if isMontserrat {
-			fontSize = maxInt(34, int(math.Round(float64(height)*0.0315)))
-			marginH = maxInt(18, int(math.Round(float64(width)*0.02)))
-			marginV = maxInt(210, int(math.Round(float64(height)*0.195)))
-			wordsPerLine = 5
-			maxCharsPerLine = 26
-		}
-	case width == height:
-		fontSize = maxInt(34, int(math.Round(float64(height)*0.040)))
-		marginH = maxInt(72, int(math.Round(float64(width)*0.10)))
-		marginV = maxInt(84, int(math.Round(float64(height)*0.11)))
-		wordsPerLine = 4
-		maxCharsPerLine = 24
-		if isMontserrat {
-			fontSize = maxInt(32, int(math.Round(float64(height)*0.037)))
-			maxCharsPerLine = 22
-		}
-	default:
-		fontSize = maxInt(34, int(math.Round(float64(height)*0.038)))
-		marginH = maxInt(72, int(math.Round(float64(width)*0.10)))
-		marginV = maxInt(54, int(math.Round(float64(height)*0.09)))
-		wordsPerLine = 5
-		maxCharsPerLine = 30
-		if isMontserrat {
-			fontSize = maxInt(32, int(math.Round(float64(height)*0.035)))
-			maxCharsPerLine = 28
-		}
-	}
-	return fontSize, marginH, marginV, wordsPerLine, maxCharsPerLine
-}
-
-func buildASSFromCaptionChunksWithStyle(chunks []captionChunk, width, height int, style fullSubtitleStyle) string {
-	if width <= 0 {
-		width = 1920
-	}
-	if height <= 0 {
-		height = 1080
-	}
-	fontSize, marginH, marginV, wordsPerLine, maxCharsPerLine := subtitleLayoutProfile(width, height, style.FontName)
-	var builder strings.Builder
-	builder.WriteString("[Script Info]\n")
-	builder.WriteString("ScriptType: v4.00+\n")
-	builder.WriteString("WrapStyle: 1\n")
-	builder.WriteString("ScaledBorderAndShadow: yes\n")
-	builder.WriteString(fmt.Sprintf("PlayResX: %d\n", width))
-	builder.WriteString(fmt.Sprintf("PlayResY: %d\n", height))
-	builder.WriteString("\n[V4+ Styles]\n")
-	builder.WriteString("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n")
-	builder.WriteString(fmt.Sprintf("Style: Default,%s,%d,&H00FFFFFF,&H000000FF,%s,%s,0,0,0,0,100,100,0,0,%d,%.1f,0,2,%d,%d,%d,1\n", style.FontName, fontSize, style.OutlineColourASS, style.BackColourASS, style.BorderStyle, style.OutlineSize, marginH, marginH, marginV))
-	builder.WriteString("\n[Events]\n")
-	builder.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
-	forceTwoLines := height > width && normalizeFontKey(style.FontName) == "montserrat"
-	blurTag := "{\\blur0.8}"
-	for _, chunk := range chunks {
-		rawText := strings.TrimSpace(chunk.Text)
-		if forceTwoLines {
-			rawText = forceBalancedTwoLineCaption(rawText, maxCharsPerLine)
-		} else {
-			rawText = wrapCaptionText(rawText, wordsPerLine, maxCharsPerLine)
-		}
-		text := escapeASSText(rawText)
-		if text == "" || chunk.End-chunk.Start < 0.15 {
-			continue
-		}
-		builder.WriteString("Dialogue: 0,")
-		builder.WriteString(formatASSTimestamp(chunk.Start))
-		builder.WriteString(",")
-		builder.WriteString(formatASSTimestamp(chunk.End))
-		builder.WriteString(",Default,,0,0,0,,")
-		builder.WriteString(blurTag)
-		builder.WriteString(text)
-		builder.WriteString("\n")
-	}
-	return builder.String()
-}
-
-func ensureEmbeddedSubtitleFontsDir() (string, error) {
-	fontRoot := filepath.Join(runtimeWorkspaceRoot(), ".autosync-runtime", "subtitle-fonts")
-	if err := os.MkdirAll(fontRoot, 0755); err != nil {
-		return "", err
-	}
-	fontPath := filepath.Join(fontRoot, "Montserrat-Regular.ttf")
-	if _, err := os.Stat(fontPath); err == nil {
-		return fontRoot, nil
-	}
-	fontData, err := embeddedFontFiles.ReadFile("fonts/Montserrat-Regular.ttf")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(fontPath, fontData, 0644); err != nil {
-		return "", err
-	}
-	return fontRoot, nil
-}
-
-func buildSubtitleFilterExpr(subtitlePath string) (string, error) {
-	filter := fmt.Sprintf("setsar=1,subtitles='%s'", escapeFFmpegFilterPath(subtitlePath))
-	fontsDir, err := ensureEmbeddedSubtitleFontsDir()
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(fontsDir) != "" {
-		filter += fmt.Sprintf(":fontsdir='%s'", escapeFFmpegFilterPath(fontsDir))
-	}
-	return filter, nil
-}
-
-func buildFullCaptionArtifacts(outputDir, videoPath string, utterances []AssemblyUtterance, timelineDuration float64, meta videoStreamMeta, style fullSubtitleStyle) (fullCaptionArtifacts, error) {
-	baseName := fullCaptionsBaseName(videoPath)
-	chunks := buildFullInterviewCaptionChunks(utterances, timelineDuration)
-	if len(chunks) == 0 {
-		return fullCaptionArtifacts{}, errors.New("unable to build subtitle chunks for the full interview")
-	}
-	transcriptText := buildFullTranscriptText(utterances, timelineDuration)
-	if strings.TrimSpace(transcriptText) == "" {
-		return fullCaptionArtifacts{}, errors.New("unable to build transcript text for the full interview")
-	}
-
-	srtData := buildSRTFromCaptionChunks(chunks)
-	assData := buildASSFromCaptionChunksWithStyle(chunks, meta.Width, meta.Height, style)
-	textData := transcriptText + "\n"
-
-	srtPath := filepath.Join(outputDir, baseName+".srt")
-	textPath := filepath.Join(outputDir, baseName+".txt")
-	assPath := filepath.Join(outputDir, baseName+".ass")
-
-	if err := os.WriteFile(srtPath, []byte(srtData), 0644); err != nil {
-		return fullCaptionArtifacts{}, err
-	}
-	if err := os.WriteFile(textPath, []byte(textData), 0644); err != nil {
-		return fullCaptionArtifacts{}, err
-	}
-	if err := os.WriteFile(assPath, []byte(assData), 0644); err != nil {
-		return fullCaptionArtifacts{}, err
-	}
-
-	tempRoot := filepath.Join(runtimeWorkspaceRoot(), ".autosync-runtime", "analysis-temp")
-	if err := os.MkdirAll(tempRoot, 0755); err != nil {
-		return fullCaptionArtifacts{}, err
-	}
-	tempDir, err := os.MkdirTemp(tempRoot, "full-captions-")
-	if err != nil {
-		return fullCaptionArtifacts{}, err
-	}
-	workASSPath := filepath.Join(tempDir, "captions.ass")
-	if err := os.WriteFile(workASSPath, []byte(assData), 0644); err != nil {
-		_ = os.RemoveAll(tempDir)
-		return fullCaptionArtifacts{}, err
-	}
-
-	return fullCaptionArtifacts{
-		SRTPath:     srtPath,
-		TextPath:    textPath,
-		ASSPath:     assPath,
-		WorkASSPath: workASSPath,
-		Cleanup: func() {
-			_ = os.RemoveAll(tempDir)
-		},
-	}, nil
-}
-
-func buildShortCaptionArtifacts(utterances []AssemblyUtterance, segmentStart, segmentEnd float64, preset shortRenderPreset, style fullSubtitleStyle) (fullCaptionArtifacts, error) {
-	var chunks []captionChunk
-	if preset.Height > preset.Width && normalizeFontKey(style.FontName) == "montserrat" {
-		chunks = buildSentenceCaptionChunks(utterances, segmentStart, segmentEnd)
-	} else {
-		_, wordsPerChunk, _, maxCharsPerChunk := captionLayoutProfile(preset)
-		chunks = buildTimedCaptionChunks(utterances, segmentStart, segmentEnd, wordsPerChunk, maxCharsPerChunk)
-	}
-	if len(chunks) == 0 {
-		return fullCaptionArtifacts{}, errors.New("unable to build subtitle chunks for this clip")
-	}
-	tempRoot := filepath.Join(runtimeWorkspaceRoot(), ".autosync-runtime", "analysis-temp")
-	if err := os.MkdirAll(tempRoot, 0755); err != nil {
-		return fullCaptionArtifacts{}, err
-	}
-	tempDir, err := os.MkdirTemp(tempRoot, "short-captions-")
-	if err != nil {
-		return fullCaptionArtifacts{}, err
-	}
-	workASSPath := filepath.Join(tempDir, "clip.ass")
-	assData := buildASSFromCaptionChunksWithStyle(chunks, preset.Width, preset.Height, style)
-	if err := os.WriteFile(workASSPath, []byte(assData), 0644); err != nil {
-		_ = os.RemoveAll(tempDir)
-		return fullCaptionArtifacts{}, err
-	}
-	return fullCaptionArtifacts{
-		WorkASSPath: workASSPath,
-		Cleanup: func() {
-			_ = os.RemoveAll(tempDir)
-		},
-	}, nil
-}
-
-func escapeFFmpegFilterPath(path string) string {
-	replacer := strings.NewReplacer(
-		"\\", "/",
-		":", "\\:",
-		"'", "\\'",
-		"[", "\\[",
-		"]", "\\]",
-		",", "\\,",
-		";", "\\;",
-	)
-	return replacer.Replace(path)
-}
-
-func computeRenderTrimWindow(segmentStart, segmentEnd, syncDelay, mediaDuration float64) (renderTrimWindow, error) {
-	videoStart := math.Max(0, segmentStart-syncDelay)
-	videoEnd := math.Max(videoStart+0.25, segmentEnd-syncDelay)
-	if mediaDuration > 0 {
-		videoEnd = math.Min(videoEnd, mediaDuration)
-	}
-	if videoEnd-videoStart < 0.25 {
-		return renderTrimWindow{}, errors.New("clip is too short after sync trimming")
-	}
-	audioStart := math.Max(0, videoStart+syncDelay)
-	audioEnd := math.Max(audioStart+0.25, videoEnd+syncDelay)
-	duration := videoEnd - videoStart
-	if audioEnd-audioStart > 0 {
-		duration = math.Min(duration, audioEnd-audioStart)
-	}
-	return renderTrimWindow{
-		VideoStart: videoStart,
-		VideoEnd:   videoEnd,
-		AudioStart: audioStart,
-		AudioEnd:   audioEnd,
-		Duration:   duration,
-	}, nil
-}
-
-func (a *App) renderShorts(req shortsRenderRequest, send func(progressEvent)) (shortsRenderResponse, error) {
-	outputDir := strings.TrimSpace(req.OutputDir)
-	if outputDir == "" {
-		outputDir = filepath.Join(filepath.Dir(req.VideoPath), strings.TrimSuffix(filepath.Base(req.VideoPath), filepath.Ext(req.VideoPath))+"_shorts")
-	}
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		return shortsRenderResponse{}, err
-	}
-
-	presets := resolveShortRenderPresets(req.Formats)
-	if len(presets) == 0 {
-		return shortsRenderResponse{}, errors.New("at least one shorts format is required")
-	}
-
-	segments := make([]shortSegment, 0, len(req.Segments))
-	for _, segment := range req.Segments {
-		if segment.Enabled {
-			segments = append(segments, segment)
-		}
-	}
-	if len(segments) == 0 {
-		return shortsRenderResponse{}, errors.New("select at least one clip to render")
-	}
-	if strings.EqualFold(strings.TrimSpace(req.CaptionsMode), "burned-in") && len(req.Utterances) == 0 {
-		return shortsRenderResponse{}, errors.New("captions require transcript utterances from Build plan")
-	}
-
-	crf := req.CRF
-	if crf <= 0 {
-		crf = 18
-	}
-	presetName := strings.TrimSpace(req.Preset)
-	if presetName == "" {
-		presetName = "medium"
-	}
-
-	stagingRoot := ensureOutputStagingRoot(outputDir)
-	stagedVideoPath, cleanupVideo, err := stageInputPathForWindowsInDir(req.VideoPath, stagingRoot)
-	if err != nil {
-		return shortsRenderResponse{}, err
-	}
-	defer cleanupVideo()
-
-	stagedAudioPath := ""
-	cleanupAudio := func() {}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		stagedAudioPath, cleanupAudio, err = stageInputPathForWindowsInDir(req.AudioPath, stagingRoot)
-		if err != nil {
-			return shortsRenderResponse{}, err
-		}
-		defer cleanupAudio()
-	}
-
-	meta, err := a.probeVideoStream(stagedVideoPath)
-	if err != nil {
-		return shortsRenderResponse{}, err
-	}
-
-	backend, err := a.resolveExecutionPlan(req.ExecutionMode, req.RemoteAddress, req.RemoteSecret, req.RemoteClientPath, true)
-	if err != nil {
-		return shortsRenderResponse{}, err
-	}
-	if backend.Cleanup != nil {
-		defer backend.Cleanup()
-	}
-
-	started := time.Now()
-	files := make([]shortsRenderedFile, 0, len(segments)*len(presets))
-	failed := make([]string, 0)
-	totalJobs := len(segments) * len(presets)
-	job := 0
-	for index, segment := range segments {
-		baseName := shortOutputBaseName(segment, index+1)
-		for _, renderPreset := range presets {
-			job++
-			if send != nil {
-				send(progressEvent{
-					Percent: round((float64(job-1)/float64(totalJobs))*100, 1),
-					Message: fmt.Sprintf("Shorts: rendering %d/%d -> %s (%s)", job, totalJobs, segment.Title, renderPreset.ID),
-				})
-			}
-			file, err := a.renderShortFile(stagedVideoPath, stagedAudioPath, outputDir, stagingRoot, meta, segment, renderPreset, req, baseName, crf, presetName, backend, send)
-			if err != nil {
-				failed = append(failed, fmt.Sprintf("%s / %s: %v", segment.Title, renderPreset.ID, err))
-				continue
-			}
-			files = append(files, file)
-		}
-	}
-
-	planPath, planErr := saveShortsPlanFile(outputDir, req, files, failed)
-	if planErr != nil {
-		failed = append(failed, fmt.Sprintf("plan.json: %v", planErr))
-	}
-	if len(files) == 0 {
-		if len(failed) > 0 {
-			return shortsRenderResponse{}, errors.New(strings.Join(failed, "\n"))
-		}
-		return shortsRenderResponse{}, errors.New("shorts render produced no files")
-	}
-
-	return shortsRenderResponse{
-		OutputDir:     outputDir,
-		PlanPath:      planPath,
-		Files:         files,
-		Duration:      time.Since(started).String(),
-		RenderedCount: len(files),
-		Failed:        failed,
-	}, nil
-}
-
-func fullCaptionsBaseName(videoPath string) string {
-	base := strings.TrimSuffix(filepath.Base(videoPath), filepath.Ext(videoPath))
-	if strings.TrimSpace(base) == "" {
-		base = "interview"
-	}
-	return base + "_subtitled"
-}
-
-func (a *App) renderFullCaptions(req fullCaptionsRenderRequest, send func(progressEvent)) (fullCaptionsRenderResponse, error) {
-	ctx, cancel := a.beginCancelableTask()
-	defer a.endCancelableTask(cancel)
-
-	if strings.TrimSpace(req.AssemblyAIKey) == "" {
-		return fullCaptionsRenderResponse{}, errors.New("AssemblyAI key is required")
-	}
-	if !strings.EqualFold(strings.TrimSpace(req.CaptionsMode), "burned-in") {
-		return fullCaptionsRenderResponse{}, errors.New("captions must be enabled")
-	}
-
-	outputDir := strings.TrimSpace(req.OutputDir)
-	if outputDir == "" {
-		outputDir = filepath.Join(filepath.Dir(req.VideoPath), strings.TrimSuffix(filepath.Base(req.VideoPath), filepath.Ext(req.VideoPath))+"_shorts")
-	}
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-
-	transcriptSource := strings.TrimSpace(req.AudioPath)
-	transcriptSourceLabel := "video"
-	syncDelay := 0.0
-	timelineDuration := 0.0
-	videoDurationHint := 0.0
-	if send != nil {
-		send(progressEvent{Message: "Captions: validating full interview sources..."})
-	}
-	if transcriptSource == "" {
-		transcriptSource = strings.TrimSpace(req.VideoPath)
-		timelineDuration, _ = a.probeDuration(req.VideoPath)
-	} else {
-		transcriptSourceLabel = "master-audio"
-		if send != nil {
-			send(progressEvent{Message: "Captions: measuring sync between video and master audio..."})
-		}
-		metrics, err := a.analyzeSync(req.VideoPath, req.AudioPath, defaultAnalyzeSeconds, defaultMaxLagSeconds)
-		if err != nil {
-			return fullCaptionsRenderResponse{}, fmt.Errorf("failed to align video with master audio for captions: %w", err)
-		}
-		syncDelay = metrics.DelaySeconds
-		timelineDuration = metrics.AudioDuration
-		videoDurationHint = metrics.VideoDuration
-		if timelineDuration <= 0 {
-			timelineDuration, _ = a.probeDuration(req.AudioPath)
-		}
-	}
-	if timelineDuration <= 0 {
-		timelineDuration, _ = a.probeDuration(transcriptSource)
-	}
-
-	if send != nil {
-		send(progressEvent{Message: "Captions: requesting transcript from AssemblyAI..."})
-	}
-	utterances, err := a.transcribeWithAssemblyAI(ctx, transcriptSource, req.AssemblyAIKey, func(event progressEvent) {
-		if send == nil {
-			return
-		}
-		send(progressEvent{Percent: event.Percent, Message: event.Message})
-	})
-	if err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-	if len(utterances) == 0 {
-		return fullCaptionsRenderResponse{}, errors.New("AssemblyAI returned no transcript utterances")
-	}
-
-	stagingRoot := ensureOutputStagingRoot(outputDir)
-	stagedVideoPath, cleanupVideo, err := stageInputPathForWindowsInDir(req.VideoPath, stagingRoot)
-	if err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-	defer cleanupVideo()
-
-	stagedAudioPath := ""
-	cleanupAudio := func() {}
-	if strings.TrimSpace(req.AudioPath) != "" {
-		stagedAudioPath, cleanupAudio, err = stageInputPathForWindowsInDir(req.AudioPath, stagingRoot)
-		if err != nil {
-			return fullCaptionsRenderResponse{}, err
-		}
-		defer cleanupAudio()
-	}
-
-	meta, err := a.probeVideoStream(stagedVideoPath)
-	if err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-	if timelineDuration <= 0 {
-		timelineDuration = meta.Duration
-	}
-	if timelineDuration <= 0 && videoDurationHint > 0 {
-		timelineDuration = videoDurationHint
-	}
-	if timelineDuration <= 0 && stagedAudioPath != "" {
-		timelineDuration, _ = a.probeDuration(stagedAudioPath)
-	}
-	if timelineDuration <= 0 {
-		return fullCaptionsRenderResponse{}, errors.New("unable to determine full interview duration")
-	}
-	trimWindow, err := computeRenderTrimWindow(0, timelineDuration, syncDelay, meta.Duration)
-	if err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-
-	backend, err := a.resolveExecutionPlan(req.ExecutionMode, req.RemoteAddress, req.RemoteSecret, req.RemoteClientPath, true)
-	if err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-	if backend.Cleanup != nil {
-		defer backend.Cleanup()
-	}
-
-	crf := req.CRF
-	if crf <= 0 {
-		crf = 18
-	}
-	presetName := strings.TrimSpace(req.Preset)
-	if presetName == "" {
-		presetName = "medium"
-	}
-
-	if send != nil {
-		send(progressEvent{Message: "Captions: building subtitle files..."})
-	}
-	style := resolveFullSubtitleStyle(req.SubtitleFont, req.SubtitleBgColor, req.SubtitleBgOpacity)
-	artifacts, err := buildFullCaptionArtifacts(outputDir, req.VideoPath, utterances, trimWindow.Duration, meta, style)
-	if err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-	if artifacts.Cleanup != nil {
-		defer artifacts.Cleanup()
-	}
-
-	if send != nil {
-		send(progressEvent{Message: "Captions: rendering full interview subtitles..."})
-	}
-	started := time.Now()
-	outputPath, err := a.renderFullCaptionsFile(
-		stagedVideoPath,
-		stagedAudioPath,
-		outputDir,
-		stagingRoot,
-		meta,
-		trimWindow,
-		artifacts.WorkASSPath,
-		fullCaptionsBaseName(req.VideoPath),
-		crf,
-		presetName,
-		backend,
-		send,
-	)
-	if err != nil {
-		return fullCaptionsRenderResponse{}, err
-	}
-
-	return fullCaptionsRenderResponse{
-		OutputPath:       outputPath,
-		Duration:         time.Since(started).String(),
-		TranscriptSource: transcriptSourceLabel,
-		SRTPath:          artifacts.SRTPath,
-		TextPath:         artifacts.TextPath,
-		ASSPath:          artifacts.ASSPath,
-	}, nil
-}
-
-func (a *App) renderFullCaptionsFile(stagedVideoPath, stagedAudioPath, outputDir, stagingRoot string, meta videoStreamMeta, trimWindow renderTrimWindow, subtitlePath, baseName string, crf int, presetName string, backend executionPlan, send func(progressEvent)) (string, error) {
-	outputPath := filepath.Join(outputDir, baseName+".mp4")
-	stagedOutputPath, finalizeOutput, cleanupOutput, err := stageOutputPathForWindows(outputPath, stagingRoot)
-	if err != nil {
-		return "", err
-	}
-	defer cleanupOutput()
-
-	subtitleFilter, err := buildSubtitleFilterExpr(subtitlePath)
-	if err != nil {
-		return "", err
-	}
-	ffmpegArgs := []string{"-y"}
-	totalSeconds := trimWindow.Duration
-	if stagedAudioPath == "" {
-		ffmpegArgs = append(ffmpegArgs,
-			"-ss", trimFloat(trimWindow.VideoStart, 3),
-			"-to", trimFloat(trimWindow.VideoEnd, 3),
-			"-i", stagedVideoPath,
-			"-map", "0:v:0",
-			"-map", "0:a?",
-			"-vf", subtitleFilter,
-			"-pix_fmt", "yuv420p",
-		)
-		ffmpegArgs = append(ffmpegArgs, videoEncodeArgsForMode(backend.Mode, crf, presetName)...)
-		ffmpegArgs = append(ffmpegArgs,
-			"-c:a", "aac",
-			"-b:a", "192k",
-			"-movflags", "+faststart",
-			"-shortest",
-			"-progress", "pipe:1",
-			"-nostats",
-			stagedOutputPath,
-		)
-	} else {
-		filterComplex := fmt.Sprintf(
-			"[0:v]trim=start=%s:end=%s,setpts=PTS-STARTPTS,%s[v];[1:a]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a]",
-			trimFloat(trimWindow.VideoStart, 3),
-			trimFloat(trimWindow.VideoEnd, 3),
-			subtitleFilter,
-			trimFloat(trimWindow.AudioStart, 3),
-			trimFloat(trimWindow.AudioEnd, 3),
-		)
-		ffmpegArgs = append(ffmpegArgs,
-			"-i", stagedVideoPath,
-			"-i", stagedAudioPath,
-			"-filter_complex", filterComplex,
-			"-map", "[v]",
-			"-map", "[a]",
-			"-pix_fmt", "yuv420p",
-		)
-		ffmpegArgs = append(ffmpegArgs, videoEncodeArgsForMode(backend.Mode, crf, presetName)...)
-		ffmpegArgs = append(ffmpegArgs,
-			"-c:a", "aac",
-			"-b:a", "192k",
-			"-movflags", "+faststart",
-			"-shortest",
-			"-progress", "pipe:1",
-			"-nostats",
-			stagedOutputPath,
-		)
-	}
-
-	args := append([]string{}, backend.PrefixArgs...)
-	args = append(args, ffmpegArgs...)
-	if err := a.runFFmpegCommand(backend.Executable, args, totalSeconds, send); err != nil {
-		return "", err
-	}
-	if err := finalizeOutput(); err != nil {
-		return "", err
-	}
-	return outputPath, nil
-}
-
-func (a *App) renderShortFile(stagedVideoPath, stagedAudioPath, outputDir, stagingRoot string, meta videoStreamMeta, segment shortSegment, renderPreset shortRenderPreset, req shortsRenderRequest, baseName string, crf int, presetName string, backend executionPlan, send func(progressEvent)) (shortsRenderedFile, error) {
-	videoStart := math.Max(0, segment.Start-req.SyncDelaySeconds)
-	videoEnd := math.Max(videoStart+0.25, segment.End-req.SyncDelaySeconds)
-	if meta.Duration > 0 {
-		videoEnd = math.Min(videoEnd, meta.Duration)
-	}
-	if videoEnd-videoStart < 0.25 {
-		return shortsRenderedFile{}, errors.New("clip is too short after sync trimming")
-	}
-
-	outputPath := filepath.Join(outputDir, fmt.Sprintf("%s_%s.mp4", baseName, renderPreset.FileSuffix))
-	if segment.ID == "full-interview" && renderPreset.ID == "source-original" {
-		outputPath = filepath.Join(outputDir, baseName+".mp4")
-	}
-	stagedOutputPath, finalizeOutput, cleanupOutput, err := stageOutputPathForWindows(outputPath, stagingRoot)
-	if err != nil {
-		return shortsRenderedFile{}, err
-	}
-	defer cleanupOutput()
-
-	effectivePreset := renderPreset
-	if effectivePreset.Width <= 0 || effectivePreset.Height <= 0 {
-		effectivePreset.Width = meta.Width
-		effectivePreset.Height = meta.Height
-		if effectivePreset.Width <= 0 || effectivePreset.Height <= 0 {
-			effectivePreset.Width = 1920
-			effectivePreset.Height = 1080
-		}
-	}
-	style := resolveFullSubtitleStyle(req.SubtitleFont, req.SubtitleBgColor, req.SubtitleBgOpacity)
-	videoFilter := buildShortVideoFilter(effectivePreset)
-	if strings.EqualFold(strings.TrimSpace(req.CaptionsMode), "burned-in") && len(req.Utterances) > 0 {
-		captionArtifacts, err := buildShortCaptionArtifacts(req.Utterances, segment.Start, segment.End, effectivePreset, style)
-		if err != nil {
-			return shortsRenderedFile{}, err
-		}
-		if captionArtifacts.Cleanup != nil {
-			defer captionArtifacts.Cleanup()
-		}
-		subtitleFilter, err := buildSubtitleFilterExpr(captionArtifacts.WorkASSPath)
-		if err != nil {
-			return shortsRenderedFile{}, err
-		}
-		videoFilter = strings.TrimSpace(videoFilter + "," + subtitleFilter)
-	}
-	ffmpegArgs := []string{"-y"}
-	totalSeconds := videoEnd - videoStart
-	if stagedAudioPath == "" {
-		ffmpegArgs = append(ffmpegArgs,
-			"-ss", trimFloat(videoStart, 3),
-			"-to", trimFloat(videoEnd, 3),
-			"-i", stagedVideoPath,
-			"-map", "0:v:0",
-			"-map", "0:a?",
-		)
-		ffmpegArgs = append(ffmpegArgs, "-vf", videoFilter)
-		ffmpegArgs = append(ffmpegArgs, "-pix_fmt", "yuv420p")
-		ffmpegArgs = append(ffmpegArgs, videoEncodeArgsForMode(backend.Mode, crf, presetName)...)
-		ffmpegArgs = append(ffmpegArgs,
-			"-c:a", "aac",
-			"-b:a", "192k",
-			"-movflags", "+faststart",
-			"-shortest",
-			"-progress", "pipe:1",
-			"-nostats",
-			stagedOutputPath,
-		)
-	} else {
-		audioStart := math.Max(0, videoStart+req.SyncDelaySeconds)
-		audioEnd := math.Max(audioStart+0.25, videoEnd+req.SyncDelaySeconds)
-		totalSeconds = math.Min(totalSeconds, audioEnd-audioStart)
-		filterComplex := fmt.Sprintf(
-			"[0:v]trim=start=%s:end=%s,setpts=PTS-STARTPTS,%s[v];[1:a]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a]",
-			trimFloat(videoStart, 3),
-			trimFloat(videoEnd, 3),
-			videoFilter,
-			trimFloat(audioStart, 3),
-			trimFloat(audioEnd, 3),
-		)
-		ffmpegArgs = append(ffmpegArgs,
-			"-i", stagedVideoPath,
-			"-i", stagedAudioPath,
-		)
-		ffmpegArgs = append(ffmpegArgs, "-filter_complex", filterComplex)
-		ffmpegArgs = append(ffmpegArgs,
-			"-map", "[v]",
-			"-map", "[a]",
-			"-pix_fmt", "yuv420p",
-		)
-		ffmpegArgs = append(ffmpegArgs, videoEncodeArgsForMode(backend.Mode, crf, presetName)...)
-		ffmpegArgs = append(ffmpegArgs,
-			"-c:a", "aac",
-			"-b:a", "192k",
-			"-movflags", "+faststart",
-			"-shortest",
-			"-progress", "pipe:1",
-			"-nostats",
-			stagedOutputPath,
-		)
-	}
-
-	args := append([]string{}, backend.PrefixArgs...)
-	args = append(args, ffmpegArgs...)
-	if err := a.runFFmpegCommand(backend.Executable, args, totalSeconds, send); err != nil {
-		return shortsRenderedFile{}, err
-	}
-	if err := finalizeOutput(); err != nil {
-		return shortsRenderedFile{}, err
-	}
-	return shortsRenderedFile{
-		SegmentID: segment.ID,
-		Title:     segment.Title,
-		Format:    renderPreset.ID,
-		Output:    outputPath,
-		Start:     round(segment.Start, 3),
-		End:       round(segment.End, 3),
-	}, nil
-}
-
-func saveShortsPlanFile(outputDir string, req shortsRenderRequest, files []shortsRenderedFile, failed []string) (string, error) {
-	planFileName := "plan.json"
-	if len(req.Segments) == 1 && req.Segments[0].ID == "full-interview" {
-		planFileName = "full_interview_plan.json"
-	}
-	planPath := filepath.Join(outputDir, planFileName)
-	payload := map[string]any{
-		"videoPath":        req.VideoPath,
-		"audioPath":        req.AudioPath,
-		"outputDir":        outputDir,
-		"segments":         req.Segments,
-		"formats":          req.Formats,
-		"captionsMode":     req.CaptionsMode,
-		"syncDelaySeconds": req.SyncDelaySeconds,
-		"files":            files,
-		"failed":           failed,
-		"savedAt":          time.Now().Format(time.RFC3339),
-	}
-	data, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(planPath, data, 0644); err != nil {
-		return "", err
-	}
-	return planPath, nil
 }
 
 func (a *App) probeDuration(path string) (float64, error) {
@@ -4744,7 +3598,16 @@ func (a *App) runFFmpegCommand(executable string, args []string, totalSeconds fl
 	}
 
 	progressDone := make(chan struct{})
-	var lastMessage string
+	var diagnosticsMu sync.Mutex
+	diagnostics := []string{}
+	recordDiagnostic := func(line string) {
+		diagnosticsMu.Lock()
+		defer diagnosticsMu.Unlock()
+		diagnostics = append(diagnostics, line)
+		if len(diagnostics) > 12 {
+			diagnostics = diagnostics[len(diagnostics)-12:]
+		}
+	}
 	go func() {
 		scanner := bufio.NewScanner(stdout)
 		progress := map[string]string{}
@@ -4775,7 +3638,6 @@ func (a *App) runFFmpegCommand(executable string, args []string, totalSeconds fl
 				continue
 			}
 			if event, ok := parseFFmpegStderrProgress(line, totalSeconds); ok {
-				lastMessage = event.Message
 				if send != nil {
 					send(event)
 				}
@@ -4784,7 +3646,7 @@ func (a *App) runFFmpegCommand(executable string, args []string, totalSeconds fl
 			if shouldIgnoreFFmpegLogLine(line) {
 				continue
 			}
-			lastMessage = line
+			recordDiagnostic(line)
 			if send != nil {
 				send(progressEvent{Message: line})
 			}
@@ -4794,8 +3656,11 @@ func (a *App) runFFmpegCommand(executable string, args []string, totalSeconds fl
 	err = cmd.Wait()
 	<-progressDone
 	if err != nil {
-		if lastMessage != "" {
-			return errors.New(lastMessage)
+		diagnosticsMu.Lock()
+		message := strings.Join(diagnostics, "\n")
+		diagnosticsMu.Unlock()
+		if message != "" {
+			return errors.New(message)
 		}
 		return err
 	}
@@ -4972,14 +3837,38 @@ func resolveSyncOutputPath(videoPath, rawOutput string) string {
 
 func resolveMulticamOutputPath(masterAudioPath, rawOutput string) string {
 	outputPath := strings.TrimSpace(rawOutput)
-	defaultName := strings.TrimSuffix(filepath.Base(masterAudioPath), filepath.Ext(masterAudioPath)) + "_multicam.mp4"
 	if outputPath == "" {
-		return filepath.Join(filepath.Dir(masterAudioPath), defaultName)
+		return nextAvailableMulticamOutputPath(filepath.Dir(masterAudioPath))
 	}
 	if looksLikeDirectoryPath(outputPath) {
-		return filepath.Join(outputPath, defaultName)
+		return nextAvailableMulticamOutputPath(outputPath)
 	}
 	return outputPath
+}
+
+func defaultMulticamOutputName() string {
+	return "multicam_" + time.Now().Format("01_02") + ".mp4"
+}
+
+func nextAvailableMulticamOutputPath(dir string) string {
+	baseDir := strings.TrimSpace(dir)
+	if baseDir == "" {
+		baseDir = "."
+	}
+	defaultName := defaultMulticamOutputName()
+	first := filepath.Join(baseDir, defaultName)
+	if _, err := os.Stat(first); errors.Is(err, os.ErrNotExist) {
+		return first
+	}
+	stem := strings.TrimSuffix(defaultName, filepath.Ext(defaultName))
+	ext := filepath.Ext(defaultName)
+	for index := 1; index < 1000; index++ {
+		candidate := filepath.Join(baseDir, fmt.Sprintf("%s_%03d%s", stem, index, ext))
+		if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate
+		}
+	}
+	return filepath.Join(baseDir, fmt.Sprintf("%s_%d%s", stem, time.Now().Unix(), ext))
 }
 
 func stageInputPathForWindows(path string) (string, func(), error) {
@@ -5051,75 +3940,6 @@ func runtimeWorkspaceRoot() string {
 	return "."
 }
 
-func appSettingsPath() string {
-	return filepath.Join(runtimeWorkspaceRoot(), ".autosync-runtime", "settings.json")
-}
-
-func loadAppSettings() (appSettings, error) {
-	path := appSettingsPath()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return appSettings{}, nil
-		}
-		return appSettings{}, err
-	}
-	var settings appSettings
-	if err := json.Unmarshal(data, &settings); err != nil {
-		return appSettings{}, err
-	}
-	settings.AssemblyAIKey, err = decryptStoredSecret(settings.AssemblyAIKey)
-	if err != nil {
-		return appSettings{}, err
-	}
-	settings.GeminiAIKey, err = decryptStoredSecret(settings.GeminiAIKey)
-	if err != nil {
-		return appSettings{}, err
-	}
-	settings.OpenAIKey, err = decryptStoredSecret(settings.OpenAIKey)
-	if err != nil {
-		return appSettings{}, err
-	}
-	settings.AIKey, err = decryptStoredSecret(settings.AIKey)
-	if err != nil {
-		return appSettings{}, err
-	}
-	if settings.GeminiAIKey == "" && settings.AIKey != "" {
-		settings.GeminiAIKey = settings.AIKey
-	}
-	if settings.OpenAIKey == "" && settings.AIKey != "" {
-		settings.OpenAIKey = settings.AIKey
-	}
-	return settings, nil
-}
-
-func saveAppSettings(settings appSettings) error {
-	path := appSettingsPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	storedSettings := settings
-	var err error
-	storedSettings.AssemblyAIKey, err = encryptStoredSecret(settings.AssemblyAIKey)
-	if err != nil {
-		return err
-	}
-	storedSettings.GeminiAIKey, err = encryptStoredSecret(settings.GeminiAIKey)
-	if err != nil {
-		return err
-	}
-	storedSettings.OpenAIKey, err = encryptStoredSecret(settings.OpenAIKey)
-	if err != nil {
-		return err
-	}
-	storedSettings.AIKey = ""
-	data, err := json.MarshalIndent(storedSettings, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0600)
-}
-
 func stageOutputPathForWindows(path, stagingRoot string) (string, func() error, func(), error) {
 	if runtime.GOOS != "windows" {
 		return path, func() error { return nil }, func() {}, nil
@@ -5155,6 +3975,61 @@ func stageOutputPathForWindows(path, stagingRoot string) (string, func() error, 
 		cleanupDirectoryIfEmpty(stagingRoot)
 	}
 	return stagedPath, finalize, cleanup, nil
+}
+
+func stageAtomicMulticamOutputPath(path, stagingRoot string) (string, func() error, func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return "", nil, nil, err
+	}
+	renderDir := filepath.Dir(path)
+	finalPath := path
+	if runtime.GOOS == "windows" && containsNonASCII(path) {
+		fileName := filepath.Base(path)
+		if shortParent := getWindowsShortPath(renderDir); shortParent != "" && !containsNonASCII(shortParent) && !containsNonASCII(fileName) {
+			renderDir = shortParent
+			finalPath = filepath.Join(shortParent, fileName)
+		} else {
+			if err := os.MkdirAll(stagingRoot, 0755); err != nil {
+				return "", nil, nil, err
+			}
+			renderDir = stagingRoot
+		}
+	}
+
+	temp, err := os.CreateTemp(renderDir, ".autosync-render-*.partial"+filepath.Ext(path))
+	if err != nil {
+		return "", nil, nil, err
+	}
+	stagedPath := temp.Name()
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", nil, nil, err
+	}
+	if err := os.Remove(stagedPath); err != nil {
+		return "", nil, nil, err
+	}
+
+	finalize := func() error {
+		if finalPath != path && filepath.Dir(finalPath) != filepath.Dir(stagedPath) {
+			return errors.New("multicam atomic finalize requires output and staged file in the same directory")
+		}
+		if err := os.Remove(finalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return os.Rename(stagedPath, finalPath)
+	}
+	cleanup := func() {
+		_ = os.Remove(stagedPath)
+		cleanupDirectoryIfEmpty(stagingRoot)
+	}
+	return stagedPath, finalize, cleanup, nil
+}
+
+func cleanupFailedMulticamOutput(path string) {
+	info, err := os.Stat(path)
+	if err == nil && info.Size() == 0 {
+		_ = os.Remove(path)
+	}
 }
 
 func buildSyncOutputName(videoPath, ext string) string {
@@ -5232,6 +4107,9 @@ func windowsPickFile(kind string) (string, error) {
 		filter = "Video files (*.mp4;*.mov;*.mkv;*.mxf;*.avi)|*.mp4;*.mov;*.mkv;*.mxf;*.avi|All files (*.*)|*.*"
 	case "audio", "master-audio":
 		filter = "Audio files (*.wav;*.mp3;*.m4a;*.aac;*.flac)|*.wav;*.mp3;*.m4a;*.aac;*.flac|All files (*.*)|*.*"
+	case "mic-audio", "mic-audio-multi", "microphones":
+		filter = "Audio files (*.wav;*.mp3;*.m4a;*.aac;*.flac)|*.wav;*.mp3;*.m4a;*.aac;*.flac|All files (*.*)|*.*"
+		multiselect = "$true"
 	case "camera-multi", "cameras":
 		filter = "Video files (*.mp4;*.mov;*.mkv;*.mxf;*.avi)|*.mp4;*.mov;*.mkv;*.mxf;*.avi|All files (*.*)|*.*"
 		multiselect = "$true"
@@ -5643,22 +4521,33 @@ func comparablePath(path string) string {
 	return normalized
 }
 
-func measuredMetricsForPath(path string, measured []multicamCameraResult) (syncMetrics, bool) {
+func measuredMetricsForPart(path string, trackSlot, partIndex int, measured []multicamCameraResult) (syncMetrics, bool) {
 	target := comparablePath(path)
 	for _, item := range measured {
 		if comparablePath(item.Path) != target {
+			continue
+		}
+		if trackSlot > 0 && item.TrackSlot != trackSlot {
+			continue
+		}
+		if partIndex > 0 && item.PartIndex != partIndex {
 			continue
 		}
 		if item.Duration <= 0 {
 			break
 		}
 		return syncMetrics{
-			DelaySeconds:  item.DelaySeconds,
-			Confidence:    item.Confidence,
-			VideoDuration: item.Duration,
+			DelaySeconds:      item.DelaySeconds,
+			Confidence:        item.Confidence,
+			VideoDuration:     item.Duration,
+			ValidationWarning: item.SyncWarning,
 		}, true
 	}
 	return syncMetrics{}, false
+}
+
+func measuredMetricsForPath(path string, measured []multicamCameraResult) (syncMetrics, bool) {
+	return measuredMetricsForPart(path, 0, 0, measured)
 }
 
 func videoCodecForMode(mode string) string {
